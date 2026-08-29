@@ -15,16 +15,22 @@
  * the user grins at the camera, "怎么一脸困惑？" when they furrow.
  */
 
-// We import the JS module from jsdelivr (not esm.sh) because MediaPipe
-// tasks-vision loads its WASM files at runtime from a path you pass to
-// FilesetResolver, and esm.sh doesn't serve the raw .wasm binaries
-// reliably — that causes "ModelFactory not set" when it tries to
-// construct a task. jsdelivr serves npm packages as static files so
-// the same origin can provide both the JS and the WASM.
-import {
-  FilesetResolver,
-  FaceLandmarker,
-} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.17/vision_bundle.mjs";
+// Keep MediaPipe out of the text-chat boot path. It is fetched only
+// after the user explicitly enables the camera, and a failed fetch is
+// retryable on the next click.
+const VISION_MODULE_URL =
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.17/vision_bundle.mjs";
+let visionModulePromise = null;
+
+async function loadVisionModule() {
+  if (!visionModulePromise) {
+    visionModulePromise = import(VISION_MODULE_URL).catch((err) => {
+      visionModulePromise = null;
+      throw err;
+    });
+  }
+  return visionModulePromise;
+}
 
 const WASM_BASE =
   "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.17/wasm";
@@ -50,9 +56,13 @@ export class FaceTracker {
     // can't get counted multiple times while the next inference is
     // still 2 s away.
     this.seq = 0;
+    this.loopTimer = null;
+    this.generation = 0;
   }
 
   async start() {
+    const generation = ++this.generation;
+    const { FilesetResolver, FaceLandmarker } = await loadVisionModule();
     const filesetResolver = await FilesetResolver.forVisionTasks(WASM_BASE);
     // Try GPU delegate first; fall back to CPU on Intel Macs where
     // WebGL compute shaders can be flaky.
@@ -75,12 +85,23 @@ export class FaceTracker {
         numFaces: 1,
       });
     }
+    if (generation !== this.generation) {
+      closeLandmarker(this.landmarker);
+      this.landmarker = null;
+      return;
+    }
     this.running = true;
     this.loop();
   }
 
   stop() {
+    this.generation++;
     this.running = false;
+    if (this.loopTimer) clearTimeout(this.loopTimer);
+    this.loopTimer = null;
+    closeLandmarker(this.landmarker);
+    this.landmarker = null;
+    this.latest = defaultSnapshot();
   }
 
   loop() {
@@ -124,13 +145,19 @@ export class FaceTracker {
     // is playing so Live2D / audio decoding have more idle main-
     // thread time. Each MediaPipe call is ~280 ms so the cost is
     // ~14% CPU in the quiet case, ~7% while iris is speaking.
-    setTimeout(() => this.loop(), this.paused ? 4000 : 2000);
+    this.loopTimer = setTimeout(() => this.loop(), this.paused ? 4000 : 2000);
   }
 
   /** Return the most recent expression snapshot (safe to call from anywhere). */
   snapshot() {
     return { ...this.latest, seq: this.seq };
   }
+}
+
+function closeLandmarker(landmarker) {
+  if (!landmarker) return;
+  try { landmarker.close?.(); } catch {}
+  try { landmarker.delete?.(); } catch {}
 }
 
 function defaultSnapshot() {

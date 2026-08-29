@@ -44,7 +44,7 @@ iris has two user-editable markdown files at the project root, both loaded into 
 - **`persona.md`** — who iris is. Describe her voice, relationship to you, roleplay setting. Edit freely; hardcoded output rules (no emoji / markdown / code blocks, because this is TTS) always stay on top.
 - **`memory.md`** — long-term facts iris knows about you. Iris saves new facts automatically by emitting `<remember>fact in one sentence</remember>` mid-reply; you can also edit it directly.
 
-Both files are **gitignored**. The repo ships committed defaults at `persona.default.md` / `memory.default.md` as fallbacks. Session history also persists across restarts via `.iris/session-meta.json` — a SHA-256 hash of the current system prompt keys the resume so changing persona / memory / voice preset automatically starts a fresh session instead of replaying the old prompt.
+Both files are **gitignored**. The repo ships committed defaults at `persona.default.md` / `memory.default.md` as fallbacks. Session history also persists across restarts via `.iris/session-meta.json` — a SHA-256 hash of the current system prompt plus the voice preset and Claude model keys the resume, so changing identity settings starts a fresh session instead of replaying incompatible history.
 
 ### Settings panel
 
@@ -57,48 +57,93 @@ The **language**, **persona** (voice preset + avatar), **speaking speed**, and *
 
 ## Running
 
-Prerequisites:
-- Node 20+
-- Python 3 with `pip install edge-tts`
-- `claude` CLI installed and logged in (`claude` works in your terminal)
-- Xcode Command Line Tools (for building whisper.cpp)
-- CMake
-- A modern browser with mic + webcam permissions
+Supported setup: macOS 12+ (Intel or Apple Silicon) or a recent x86_64/arm64
+Linux distribution. Windows users should use WSL2; the supplied installers are
+POSIX shell scripts and are not tested in native PowerShell. You need:
+
+- Node.js 20+
+- Python 3 and `edge-tts` (`python3 -m pip install --user edge-tts`, or
+  `pipx install edge-tts`)
+- the `claude` CLI, installed and logged in (`claude` must work in the same shell)
+- Git, CMake, curl, tar, and a C/C++ toolchain
+- on macOS, Xcode Command Line Tools (`xcode-select --install`)
+- a modern browser with microphone and webcam permissions
 
 ```bash
-# 1. Build whisper.cpp and download the default model (~181 MB)
+# 1. Install the exact Node dependencies from package-lock.json
+npm ci
+
+# 2. Build pinned whisper.cpp v1.8.6 and verify the model (~181 MB)
 ./scripts/install-whisper.sh
 
-# 2. (optional, recommended) Paraformer-zh for faster / more accurate Chinese
-./scripts/install-paraformer.sh
-
-# 3. Install node deps
-npm install
-
-# 4. Start the server
+# 3. Start the loopback-only server
 npm run dev
 # open http://localhost:3000
 ```
 
+The whisper installer verifies the official model's SHA-256. For a controlled
+mirror, set both `IRIS_WHISPER_MODEL_URL` and an independently obtained digest
+in `IRIS_WHISPER_MODEL_SHA256`.
+
+Paraformer is optional. Its installer pins and verifies the SHA-256 of the fixed
+official `sherpa-onnx-paraformer-zh-2023-09-14` GitHub release asset:
+
+```bash
+./scripts/install-paraformer.sh
+```
+
+For a controlled mirror, set both `IRIS_PARAFORMER_URL` and a SHA-256 obtained
+through a trusted independent channel in `IRIS_PARAFORMER_SHA256`. If you skip
+Paraformer, Chinese input falls back to whisper.cpp.
+
 First reply is ~4 s (cold Claude subprocess + model warm-up). Every subsequent reply lands a first audio chunk in roughly 1 s.
+
+### Network and privacy boundary
+
+Speech recognition and file storage stay local after model setup. The Claude CLI
+receives the transcript, expression hint, persona, and memory as prompt context;
+`edge-tts` receives reply text for synthesis. Internet access is also required
+for browser-loaded Live2D, VAD, and MediaPipe packages/models. A CDN outage can
+therefore disable voice, tracking, or the avatar while the local server is up.
+The server binds to `127.0.0.1`; iris is not a LAN or public deployment as
+shipped.
 
 ### Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `PORT` | `3000` | Loopback HTTP/WebSocket port |
 | `IRIS_CLAUDE_MODEL` | `sonnet` | Default Claude model (UI picker overrides per-connection) |
-| `IRIS_WHISPER_MODEL` | `ggml-small-q5_1.bin` | Default whisper model |
+| `IRIS_WHISPER_MODEL` | `scripts/whisper.cpp/models/ggml-small-q5_1.bin` | Default/auto whisper model path; relative paths resolve from the process working directory |
 | `IRIS_WHISPER_MODEL_EN` / `_ZH` | `$IRIS_WHISPER_MODEL` | Per-language whisper override |
 | `IRIS_PARAFORMER_MODEL` | `models/paraformer-zh/model.int8.onnx` | Paraformer ONNX path |
-| `IRIS_VOICE_EN` / `IRIS_VOICE_ZH` | `AvaNeural` / `XiaoxiaoNeural` | Legacy female edge-tts voices |
-| `IRIS_VOICE_EN_M` / `IRIS_VOICE_ZH_M` | `AndrewNeural` / `YunxiNeural` | Legacy male edge-tts voices |
+| `IRIS_PARAFORMER_TOKENS` | `models/paraformer-zh/tokens.txt` | Paraformer token file path |
+| `IRIS_VOICE_PRESET` | `female-xiaoxiao` | Startup preset; one of the preset IDs defined in `server/tts.js` |
 | `IRIS_TTS_RATE` | `0` | Default speaking speed offset (−50..+50 %) |
+| `IRIS_TTS_BIN` | auto-detected `edge-tts` | Explicit path to the `edge-tts` executable |
 | `IRIS_AVATAR_FEMALE_URL` | Haru CDN | Custom female Live2D `.model3.json` URL |
 | `IRIS_AVATAR_MALE_URL` | Natori CDN | Custom male Live2D `.model3.json` URL |
 
-### Note on Metal / Apple Silicon
+`IRIS_VOICE_EN`, `IRIS_VOICE_ZH`, and their `_M` variants are not runtime
+settings. Choose a built-in preset in the UI, or add a preset in `server/tts.js`.
+Custom avatar URLs and every texture/motion they reference must be reachable by
+the browser and permit the required cross-origin requests.
 
-`install-whisper.sh` disables the Metal backend (`-DGGML_METAL=OFF`) because Metal produced garbled output on Intel Macs. On Apple Silicon, remove that flag from the script for much faster GPU-accelerated STT.
+### Platform notes
+
+`install-whisper.sh` automatically enables Metal + Accelerate on Apple Silicon,
+uses Accelerate without Metal on Intel macOS, and selects a portable CPU build
+on Linux. Override the build parallelism with `IRIS_BUILD_JOBS`.
+
+### Quality checks
+
+```bash
+npm test          # deterministic unit tests; no models or network needed
+npm run check     # syntax checks plus tests
+npm run audit     # production dependency audit; requires npm registry access
+```
+
+CI runs `npm ci`, `npm run check`, and `npm run audit` on Node 20.
 
 ## Layout
 
@@ -172,7 +217,7 @@ iris/
 - **`persona.md`**——定义她的身份：声音、与你的关系、角色扮演的设定等。可自由编辑；硬编码的输出规则（禁用 emoji、markdown、代码块，因输出直送 TTS）始终位居最上层，不可覆盖。
 - **`memory.md`**——关于你的长期事实。她在回复中发出 `<remember>一句话</remember>` 即会自动追加至此文件，你亦可直接编辑。
 
-二者均 **不纳入 git**。仓库内置 `persona.default.md` / `memory.default.md` 作为回落。会话历史通过 `.iris/session-meta.json` 跨重启持久化——其中记录了当前系统提示词的 SHA-256；修改人设、记忆或预设后会自动开启新会话，而非让旧 prompt 继续生效。
+二者均 **不纳入 git**。仓库内置 `persona.default.md` / `memory.default.md` 作为回落。会话历史通过 `.iris/session-meta.json` 跨重启持久化——系统提示词 SHA-256、音色预设与 Claude 模型共同决定是否续接；修改身份相关设置后会自动开启新会话，避免续接不兼容的历史。
 
 ### 设置面板
 
@@ -185,45 +230,86 @@ iris/
 
 ### 运行
 
-前置条件：
-- Node 20 及以上
-- Python 3，执行 `pip install edge-tts`
-- 已安装并登录的 `claude` CLI（终端中 `claude` 命令可正常使用）
-- Xcode Command Line Tools（用于编译 whisper.cpp）
-- CMake
+推荐环境为 macOS 12 以上（Intel 或 Apple Silicon），或较新的 x86_64 /
+arm64 Linux。Windows 建议使用 WSL2；仓库内的安装器是 POSIX shell 脚本，
+尚未在原生 PowerShell 下验证。前置条件如下：
+
+- Node.js 20 以上
+- Python 3 与 `edge-tts`（执行 `python3 -m pip install --user edge-tts`，
+  或 `pipx install edge-tts`）
+- 已安装并登录的 `claude` CLI，且同一终端内可直接执行 `claude`
+- Git、CMake、curl、tar 与 C/C++ 工具链
+- macOS 另需 Xcode Command Line Tools（`xcode-select --install`）
 - 支持麦克风与摄像头权限的现代浏览器
 
 ```bash
-# 1. 编译 whisper.cpp 并下载默认模型(约 181 MB)
+# 1. 严格按 package-lock.json 安装 Node 依赖
+npm ci
+
+# 2. 编译固定于 v1.8.6 的 whisper.cpp，并校验默认模型（约 181 MB）
 ./scripts/install-whisper.sh
 
-# 2. (可选，推荐)安装 Paraformer-zh，中文识别更快更准
-./scripts/install-paraformer.sh
-
-# 3. 安装 node 依赖
-npm install
-
-# 4. 启动服务
+# 3. 启动仅监听本机回环地址的服务
 npm run dev
 # 打开 http://localhost:3000
 ```
 
+whisper 安装器会校验官方模型的 SHA-256。若使用受控镜像，须同时设置
+`IRIS_WHISPER_MODEL_URL`，以及从独立可信渠道取得的
+`IRIS_WHISPER_MODEL_SHA256`。
+
+Paraformer 为可选项。安装器已固定并校验官方 GitHub release 中
+`sherpa-onnx-paraformer-zh-2023-09-14` 文件的 SHA-256：
+
+```bash
+./scripts/install-paraformer.sh
+```
+
+若使用受控镜像，须同时设置 `IRIS_PARAFORMER_URL`，以及从独立可信渠道取得的
+`IRIS_PARAFORMER_SHA256`。不安装 Paraformer 时，中文识别会回退至 whisper.cpp。
+
 首轮回复约需 4 秒（冷启动 Claude 子进程与模型预热），此后每轮首段音频大致在 1 秒内送达。
+
+### 网络与隐私边界
+
+模型安装完成后，语音识别与文件存储留在本机。Claude CLI 会收到转写文本、表情
+提示、人设和记忆作为 prompt 上下文；`edge-tts` 会收到回复文字用于合成。浏览器
+还须联网加载 Live2D、VAD、MediaPipe 代码与模型。因此 CDN 故障时，即使本地服务
+正常，语音、追踪或形象也可能不可用。服务默认仅监听 `127.0.0.1`，当前形态不用于
+局域网或公网部署。
 
 ### 环境变量
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
+| `PORT` | `3000` | 本机 HTTP / WebSocket 端口 |
 | `IRIS_CLAUDE_MODEL` | `sonnet` | 默认 Claude 模型（UI 选择会覆盖每个连接的值）|
-| `IRIS_WHISPER_MODEL` | `ggml-small-q5_1.bin` | 默认 whisper 模型 |
+| `IRIS_WHISPER_MODEL` | `scripts/whisper.cpp/models/ggml-small-q5_1.bin` | 默认及自动识别使用的 whisper 模型路径；相对路径按进程工作目录解析 |
 | `IRIS_WHISPER_MODEL_EN` / `_ZH` | 同上 | 按语言覆盖 whisper 模型 |
 | `IRIS_PARAFORMER_MODEL` | `models/paraformer-zh/model.int8.onnx` | Paraformer ONNX 路径 |
-| `IRIS_VOICE_EN` / `IRIS_VOICE_ZH` | `AvaNeural` / `XiaoxiaoNeural` | 女声 edge-tts 默认 |
-| `IRIS_VOICE_EN_M` / `IRIS_VOICE_ZH_M` | `AndrewNeural` / `YunxiNeural` | 男声 edge-tts 默认 |
+| `IRIS_PARAFORMER_TOKENS` | `models/paraformer-zh/tokens.txt` | Paraformer token 文件路径 |
+| `IRIS_VOICE_PRESET` | `female-xiaoxiao` | 启动音色预设，值须为 `server/tts.js` 内的预设 ID |
 | `IRIS_TTS_RATE` | `0` | 默认语速偏移（−50..+50 %）|
+| `IRIS_TTS_BIN` | 自动查找 `edge-tts` | 显式指定 `edge-tts` 可执行文件路径 |
 | `IRIS_AVATAR_FEMALE_URL` | Haru CDN | 自定义女性 Live2D `.model3.json` URL |
 | `IRIS_AVATAR_MALE_URL` | Natori CDN | 自定义男性 Live2D `.model3.json` URL |
 
-### Metal / Apple Silicon 说明
+`IRIS_VOICE_EN`、`IRIS_VOICE_ZH` 及其 `_M` 变体并不是有效的运行时配置。
+请选择 UI 内置预设，或在 `server/tts.js` 中新增预设。自定义形象 URL 及其引用的
+纹理、动作资源必须可被浏览器访问，并允许所需的跨域请求。
 
-`install-whisper.sh` 以 `-DGGML_METAL=OFF` 关闭了 Metal 后端，因其在 Intel Mac 上会产生异常输出。若使用 Apple Silicon，请移除该 flag 以启用 GPU 加速，性能提升十分明显。
+### 平台说明
+
+`install-whisper.sh` 会在 Apple Silicon 上自动启用 Metal + Accelerate，在 Intel
+macOS 上使用无 Metal 的 Accelerate，并在 Linux 上选择可移植 CPU 构建。可通过
+`IRIS_BUILD_JOBS` 调整并行编译任务数。
+
+### 质量检查
+
+```bash
+npm test          # 确定性单元测试，不需要模型或网络
+npm run check     # JavaScript 语法检查与测试
+npm run audit     # 生产依赖安全审计，需要访问 npm registry
+```
+
+CI 在 Node 20 上依次运行 `npm ci`、`npm run check` 与 `npm run audit`。

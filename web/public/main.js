@@ -9,8 +9,6 @@
  */
 
 import { blobToBase64 } from "/audio.js";
-import { VADRecorder } from "/vad.js";
-import { FaceTracker } from "/face.js";
 import { AvatarStage } from "/stage.js";
 
 const statusEl = document.getElementById("status");
@@ -18,6 +16,7 @@ const transcriptEl = document.getElementById("transcript");
 const form = document.getElementById("compose");
 const input = document.getElementById("input");
 const micBtn = document.getElementById("mic");
+const cameraBtn = document.getElementById("camera");
 const langSel = document.getElementById("lang");
 const personaSel = document.getElementById("persona");
 const rateSel = document.getElementById("rate");
@@ -43,6 +42,7 @@ const presetInfo = {};
 // Fallback avatar URLs per gender, overridden by server-side
 // IRIS_AVATAR_*_URL env vars. Populated in populatePresetDropdown.
 const defaultAvatarUrls = { female: null, male: null };
+let committedPresetId = null;
 
 const savedLang = localStorage.getItem(LANG_STORAGE_KEY);
 if (savedLang && ["auto", "en", "zh"].includes(savedLang)) {
@@ -61,12 +61,15 @@ langSel.addEventListener("change", () => {
 async function populatePresetDropdown() {
   let data;
   try {
-    const r = await fetch("/api/config");
+    const r = await fetch("/api/config", {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
     if (!r.ok) throw new Error(String(r.status));
     data = await r.json();
   } catch (err) {
     console.warn("failed to load presets:", err);
-    return;
+    return false;
   }
   const presets = data.presets || [];
   const groups = { female: [], male: [] };
@@ -112,15 +115,26 @@ async function populatePresetDropdown() {
       localStorage.setItem(PRESET_STORAGE_KEY, fallback);
     }
   }
+  return true;
 }
 
 personaSel.addEventListener("change", async () => {
-  localStorage.setItem(PRESET_STORAGE_KEY, personaSel.value);
+  const requestedPreset = personaSel.value;
+  const previousPreset = committedPresetId;
+  personaSel.disabled = true;
+  const changed = await rebuildStageForPreset(requestedPreset);
+  personaSel.disabled = false;
+  if (!changed && previousPreset && presetInfo[previousPreset]) {
+    // Keep voice and avatar selection in lockstep if the new model
+    // cannot load. AvatarStage retains the previous visible model.
+    personaSel.value = previousPreset;
+    localStorage.setItem(PRESET_STORAGE_KEY, previousPreset);
+    pushConfig();
+    return;
+  }
+  committedPresetId = requestedPreset;
+  localStorage.setItem(PRESET_STORAGE_KEY, requestedPreset);
   pushConfig();
-  // Rebuild the stage to reflect the new preset. If the avatar
-  // URL type is the same as the current stage (Live2D vs Portrait)
-  // we can swap the model in place; otherwise we fully rebuild.
-  await rebuildStageForPreset(personaSel.value);
 });
 
 // Accept any previously stored rate only if it still matches one of
@@ -169,28 +183,67 @@ function pushConfig() {
 
 let ws;
 let currentAssistantBubble = null;
+let reconnectTimer = null;
+let socketGeneration = 0;
+let shuttingDown = false;
 
-function connect() {
+async function connect() {
+  if (shuttingDown) return;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  const generation = ++socketGeneration;
+  statusEl.textContent = "connecting…";
+  try {
+    // The server rotates its HttpOnly websocket token on restart.
+    // Refresh it before every handshake so reconnects recover without
+    // exposing the token to JavaScript.
+    if (Object.keys(presetInfo).length === 0) {
+      if (!(await populatePresetDropdown())) throw new Error("config unavailable");
+    } else {
+      const response = await fetch("/api/config", {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) throw new Error(`config ${response.status}`);
+    }
+  } catch (err) {
+    if (generation !== socketGeneration || shuttingDown) return;
+    statusEl.textContent = "server unavailable — reconnecting…";
+    reconnectTimer = setTimeout(connect, 1500);
+    return;
+  }
+  if (generation !== socketGeneration || shuttingDown) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  const socket = new WebSocket(`${proto}://${location.host}/ws`);
+  ws = socket;
 
-  ws.addEventListener("open", () => {
+  socket.addEventListener("open", () => {
+    if (generation !== socketGeneration || socket !== ws) return;
     statusEl.textContent = "connected · ready";
     // Push current voice prefs so the server uses them from the
     // very first turn instead of the defaults.
     pushConfig();
   });
 
-  ws.addEventListener("close", () => {
+  socket.addEventListener("close", (event) => {
+    if (generation !== socketGeneration || socket !== ws) return;
+    ws = null;
+    cancelTtsPlayback({ notifyServer: false, markBubble: true });
+    if (event.code === 4001) {
+      statusEl.textContent = "opened in another tab — reload to reconnect";
+      return;
+    }
     statusEl.textContent = "disconnected — reconnecting…";
-    setTimeout(connect, 1500);
+    if (!shuttingDown) reconnectTimer = setTimeout(connect, 1500);
   });
 
-  ws.addEventListener("error", () => {
+  socket.addEventListener("error", () => {
+    if (generation !== socketGeneration || socket !== ws) return;
     statusEl.textContent = "socket error";
   });
 
-  ws.addEventListener("message", (ev) => {
+  socket.addEventListener("message", (ev) => {
+    if (generation !== socketGeneration || socket !== ws) return;
     let msg;
     try {
       msg = JSON.parse(ev.data);
@@ -219,6 +272,7 @@ function handleServerMessage(msg) {
       appendEmptyBubble();
       break;
     case "assistant_chunk":
+      ttsSuppressed = false;
       if (!currentAssistantBubble) currentAssistantBubble = appendBubble("assistant", "");
       currentAssistantBubble.textContent += msg.text;
       transcriptEl.scrollTop = transcriptEl.scrollHeight;
@@ -228,7 +282,7 @@ function handleServerMessage(msg) {
       statusEl.textContent = "ready";
       break;
     case "tts_audio":
-      enqueueTtsAudio(msg.data);
+      if (!ttsSuppressed) enqueueTtsAudio(msg.data);
       break;
     case "avatar_expression":
       avatarStage?.setMood(msg.name);
@@ -243,10 +297,12 @@ function handleServerMessage(msg) {
         currentAssistantBubble.classList.add("interrupted");
         currentAssistantBubble = null;
       }
+      ttsSuppressed = true;
       break;
     case "error":
       appendBubble("assistant", `⚠️ ${msg.message}`);
       currentAssistantBubble = null;
+      ttsSuppressed = true;
       statusEl.textContent = `error: ${msg.message}`;
       break;
   }
@@ -262,6 +318,11 @@ function handleServerMessage(msg) {
 let audioCtx = null;
 const playQueue = [];
 let playing = false;
+let playbackGeneration = 0;
+let pumpPromise = null;
+let currentAudioSource = null;
+let settleCurrentAudio = null;
+let ttsSuppressed = false;
 
 function ensureAudioCtx() {
   if (audioCtx) return audioCtx;
@@ -276,12 +337,16 @@ window.addEventListener("pointerdown", () => {
 }, { once: false });
 
 async function enqueueTtsAudio(base64) {
-  const bin = atob(base64);
-  const len = bin.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
-  playQueue.push(bytes.buffer);
-  if (!playing) pumpPlayQueue();
+  try {
+    const bin = atob(base64);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+    playQueue.push({ generation: playbackGeneration, data: bytes.buffer });
+    startPlayPump();
+  } catch (err) {
+    console.warn("invalid tts payload:", err);
+  }
 }
 
 
@@ -291,11 +356,11 @@ async function enqueueTtsAudio(base64) {
 let ttsAnalyser = null;
 let ttsLipSyncRAF = null;
 
-function startLipSyncLoop() {
+function startLipSyncLoop(generation) {
   if (ttsLipSyncRAF || !ttsAnalyser || !avatarStage) return;
   const data = new Uint8Array(ttsAnalyser.fftSize);
   const loop = () => {
-    if (!playing) {
+    if (!playing || generation !== playbackGeneration) {
       avatarStage?.setMouthOpen(0);
       ttsLipSyncRAF = null;
       return;
@@ -316,14 +381,18 @@ function startLipSyncLoop() {
 }
 
 async function pumpPlayQueue() {
-  if (playing) return;
+  const generation = playbackGeneration;
   playing = true;
   ttsSpeaking = true;
   ttsStartedAt = Date.now();
   // Trigger a "speaking" body motion so iris's torso moves while
   // she talks — not just her mouth. Tries a handful of common
   // non-idle groups and falls back to re-triggering Idle.
-  avatarStage?.playSpeakingMotion?.();
+  try {
+    await Promise.resolve(avatarStage?.playSpeakingMotion?.());
+  } catch (err) {
+    console.warn("speaking motion failed:", err);
+  }
   // Pause face tracking while iris is speaking — MediaPipe's
   // inference is ~280 ms on this CPU and fights Live2D / audio
   // decoding for main-thread time. The user isn't looking at their
@@ -336,43 +405,77 @@ async function pumpPlayQueue() {
   // while playing is true, which stops playback and kicks off a new
   // user turn.
 
-  const ctx = ensureAudioCtx();
-  if (ctx.state === "suspended") {
-    try { await ctx.resume(); } catch {}
-  }
-  if (!ttsAnalyser) {
-    ttsAnalyser = ctx.createAnalyser();
-    ttsAnalyser.fftSize = 1024;
-    ttsAnalyser.connect(ctx.destination);
-  }
-  startLipSyncLoop();
+  try {
+    const ctx = ensureAudioCtx();
+    if (ctx.state === "suspended") {
+      try { await ctx.resume(); } catch {}
+    }
+    if (!ttsAnalyser) {
+      ttsAnalyser = ctx.createAnalyser();
+      ttsAnalyser.fftSize = 1024;
+      ttsAnalyser.connect(ctx.destination);
+    }
+    startLipSyncLoop(generation);
 
-  while (playQueue.length > 0 && playing) {
-    const ab = playQueue.shift();
-    try {
-      const buffer = await ctx.decodeAudioData(ab.slice(0));
-      if (!playing) break; // interrupted while decoding
-      await new Promise((resolve) => {
-        const src = ctx.createBufferSource();
-        src.buffer = buffer;
-        src.connect(ttsAnalyser);
-        src.onended = () => {
-          currentAudioSource = null;
-          resolve();
-        };
-        currentAudioSource = src;
-        src.start();
-      });
-    } catch (err) {
-      console.warn("tts decode/play failed:", err);
+    while (generation === playbackGeneration && playQueue.length > 0) {
+      const item = playQueue.shift();
+      if (!item || item.generation !== generation) continue;
+      try {
+        const buffer = await ctx.decodeAudioData(item.data.slice(0));
+        if (generation !== playbackGeneration) break;
+        await playDecodedBuffer(ctx, buffer, generation);
+      } catch (err) {
+        console.warn("tts decode/play failed:", err);
+      }
+    }
+  } finally {
+    if (generation === playbackGeneration) {
+      playing = false;
+      ttsSpeaking = false;
+      avatarStage?.setMouthOpen(0);
+      if (faceTracker) faceTracker.paused = false;
     }
   }
+}
 
-  playing = false;
-  ttsSpeaking = false;
-  avatarStage?.setMouthOpen(0);
-  // Resume face tracking now that iris has stopped speaking.
-  if (faceTracker) faceTracker.paused = false;
+function startPlayPump() {
+  if (pumpPromise || playQueue.length === 0) return;
+  pumpPromise = pumpPlayQueue().finally(() => {
+    pumpPromise = null;
+    if (playQueue.some((item) => item.generation === playbackGeneration)) {
+      startPlayPump();
+    }
+  });
+}
+
+function playDecodedBuffer(ctx, buffer, generation) {
+  return new Promise((resolve) => {
+    const src = ctx.createBufferSource();
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (currentAudioSource === src) currentAudioSource = null;
+      if (settleCurrentAudio === finish) settleCurrentAudio = null;
+      try { src.disconnect(); } catch {}
+      resolve();
+    };
+    src.buffer = buffer;
+    src.connect(ttsAnalyser);
+    src.onended = finish;
+    currentAudioSource = src;
+    settleCurrentAudio = finish;
+    if (generation !== playbackGeneration) {
+      finish();
+      return;
+    }
+    try {
+      src.start();
+    } catch (err) {
+      finish();
+      throw err;
+    }
+  });
 }
 
 function appendBubble(role, text) {
@@ -400,14 +503,21 @@ function appendEmptyBubble() {
 }
 
 function sendText(text) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  appendBubble("user", text);
-  statusEl.textContent = "iris is thinking…";
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false;
   // Typed turns deserve the same facial context as spoken turns —
   // the vision hint is useful whether the user's hands are on the
   // keyboard or not.
   const expression = faceTracker ? faceTracker.snapshot() : null;
-  ws.send(JSON.stringify({ type: "user_text", text, expression }));
+  try {
+    socket.send(JSON.stringify({ type: "user_text", text, expression }));
+  } catch (err) {
+    console.warn("text send failed:", err);
+    return false;
+  }
+  appendBubble("user", text);
+  statusEl.textContent = "iris is thinking…";
+  return true;
 }
 
 // --- settings modal ----------------------------------------------------
@@ -463,8 +573,10 @@ async function saveField(kind, value) {
     });
     if (!r.ok) throw new Error(`${kind} ${r.status}`);
     setSettingsStatus(`${kind} saved`, "ok");
+    return true;
   } catch (err) {
     setSettingsStatus(`save failed: ${err.message}`, "err");
+    return false;
   }
 }
 
@@ -477,13 +589,13 @@ document.getElementById("memory-save").addEventListener("click", () => {
 
 document.getElementById("persona-reset").addEventListener("click", async () => {
   if (!confirm("Restore the default persona? Your current persona will be lost.")) return;
-  await saveField("persona", ""); // empty -> server falls back to default
-  await openSettings(); // reload to show the default content
+  const saved = await saveField("persona", ""); // empty -> server falls back to default
+  if (saved) await openSettings(); // reload only after a confirmed save
 });
 document.getElementById("memory-clear").addEventListener("click", async () => {
   if (!confirm("Clear all memory? I will forget everything stored in memory.md.")) return;
-  await saveField("memory", "");
-  memoryText.value = "";
+  const saved = await saveField("memory", "");
+  if (saved) memoryText.value = "";
 });
 document.getElementById("session-reset").addEventListener("click", async () => {
   if (!confirm("Start a fresh conversation? The old session is kept on disk but I won't see it.")) return;
@@ -500,7 +612,11 @@ document.getElementById("session-reset").addEventListener("click", async () => {
 });
 
 async function sendAudio(wavBlob) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    statusEl.textContent = "audio not sent · reconnecting";
+    return false;
+  }
   if (!wavBlob || wavBlob.size < 200) {
     statusEl.textContent = "recording too short";
     return;
@@ -513,9 +629,22 @@ async function sendAudio(wavBlob) {
   const language = langSel.value || "auto";
   const expression = faceTracker ? faceTracker.snapshot() : null;
   statusEl.textContent = "uploading audio…";
-  ws.send(
-    JSON.stringify({ type: "user_audio", data, language, expression })
-  );
+  // Base64 conversion is asynchronous. The socket may have closed or
+  // been replaced by a reconnect while it was running.
+  if (socket !== ws || socket.readyState !== WebSocket.OPEN) {
+    statusEl.textContent = "audio not sent · connection changed";
+    return false;
+  }
+  try {
+    socket.send(
+      JSON.stringify({ type: "user_audio", data, language, expression })
+    );
+    return true;
+  } catch (err) {
+    console.warn("audio send failed:", err);
+    statusEl.textContent = "audio not sent · reconnecting";
+    return false;
+  }
 }
 
 // --- form submit --------------------------------------------------------
@@ -524,8 +653,14 @@ form.addEventListener("submit", (ev) => {
   ev.preventDefault();
   const text = input.value.trim();
   if (!text) return;
-  sendText(text);
-  input.value = "";
+  if (sendText(text)) {
+    input.value = "";
+  } else {
+    // Keep the typed message in the composer so a disconnect never
+    // silently discards it. The user can submit again after reconnect.
+    statusEl.textContent = "not sent · waiting for connection";
+    input.focus();
+  }
 });
 
 // --- continuous voice chat (Silero VAD) ---------------------------------
@@ -544,10 +679,44 @@ const INTERRUPT_GRACE_MS = 1000;
 // should be ignored. onSpeechEnd then drops the clip instead of
 // shipping it to whisper as a bogus user turn.
 let dropCurrentSegment = false;
+let voiceGeneration = 0;
+let voiceInitPromise = null;
+let pendingVadRecorder = null;
+
+function setMicUi(state, detail = "") {
+  const enabled = state === "on" || state === "recording";
+  micBtn.disabled = state === "starting";
+  micBtn.classList.toggle("recording", state === "recording");
+  micBtn.classList.toggle("muted", state === "off" || state === "error");
+  micBtn.setAttribute("aria-pressed", String(enabled));
+  if (state === "starting") {
+    micBtn.textContent = "starting…";
+    micBtn.title = "Requesting microphone access";
+    micBtn.setAttribute("aria-label", micBtn.title);
+  } else if (enabled) {
+    micBtn.textContent = state === "recording" ? "listening…" : "mic on";
+    micBtn.title = "Disable microphone and voice activity detection";
+    micBtn.setAttribute("aria-label", micBtn.title);
+  } else {
+    micBtn.textContent = state === "error" ? "retry mic" : "mic off";
+    micBtn.title = state === "error"
+      ? `Retry microphone${detail ? `: ${detail}` : ""}`
+      : "Enable microphone and voice activity detection";
+    micBtn.setAttribute("aria-label", micBtn.title);
+  }
+}
 
 async function initVoice() {
-  try {
-    vadRecorder = new VADRecorder({
+  if (vadRecorder) return true;
+  if (voiceInitPromise) return voiceInitPromise;
+  const generation = ++voiceGeneration;
+  setMicUi("starting");
+  const task = (async () => {
+    let recorder = null;
+    try {
+      const { VADRecorder } = await import("/vad.js");
+      if (generation !== voiceGeneration) return false;
+      recorder = new VADRecorder({
       onSpeechStart: () => {
         // If iris is in the middle of speaking, treat as a possible
         // interrupt — but only after a grace window. The first ~1 s
@@ -566,28 +735,66 @@ async function initVoice() {
         }
         dropCurrentSegment = false;
         statusEl.textContent = "listening…";
-        micBtn.classList.add("recording");
+        setMicUi("recording");
       },
       onSpeechEnd: async (wavBlob) => {
         if (dropCurrentSegment) {
           dropCurrentSegment = false;
           return;
         }
-        micBtn.classList.remove("recording");
+        setMicUi("on");
         statusEl.textContent = "transcribing…";
         await sendAudio(wavBlob);
       },
       onMisfire: () => {
         dropCurrentSegment = false;
-        micBtn.classList.remove("recording");
+        setMicUi("on");
         statusEl.textContent = "ready";
       },
-    });
-    await vadRecorder.start();
-    statusEl.textContent = "listening for you · just talk";
-  } catch (err) {
-    console.error(err);
-    statusEl.textContent = `mic error: ${err.message || err.name}`;
+      });
+      pendingVadRecorder = recorder;
+      await recorder.start();
+      if (generation !== voiceGeneration) {
+        recorder.stop();
+        return false;
+      }
+      pendingVadRecorder = null;
+      vadRecorder = recorder;
+      setMicUi("on");
+      statusEl.textContent = "listening for you · just talk";
+      return true;
+    } catch (err) {
+      recorder?.stop();
+      if (pendingVadRecorder === recorder) pendingVadRecorder = null;
+      if (generation === voiceGeneration) {
+        console.error(err);
+        const detail = err.message || err.name || "unavailable";
+        setMicUi("error", detail);
+        statusEl.textContent = `mic error: ${detail} · click retry`;
+      }
+      return false;
+    }
+  })();
+  voiceInitPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (voiceInitPromise === task) voiceInitPromise = null;
+  }
+}
+
+function stopVoice({ updateUi = true } = {}) {
+  voiceGeneration++;
+  dropCurrentSegment = false;
+  const recorders = new Set([vadRecorder, pendingVadRecorder]);
+  vadRecorder = null;
+  pendingVadRecorder = null;
+  for (const recorder of recorders) {
+    try { recorder?.stop(); } catch {}
+  }
+  if (updateUi) {
+    setMicUi("off");
+    statusEl.textContent = "microphone off";
   }
 }
 
@@ -597,76 +804,129 @@ async function initVoice() {
  * server to abort the Claude subprocess and skip further TTS, and fires
  * the mouth back to resting.
  */
-let currentAudioSource = null;
 function interruptIris() {
-  try {
-    if (currentAudioSource) {
-      currentAudioSource.onended = null;
-      currentAudioSource.stop();
-      currentAudioSource.disconnect();
-    }
-  } catch {}
-  currentAudioSource = null;
+  cancelTtsPlayback({ notifyServer: true, markBubble: true });
+}
+
+function cancelTtsPlayback({ notifyServer = false, markBubble = false } = {}) {
+  playbackGeneration++;
+  ttsSuppressed = true;
   playQueue.length = 0;
   playing = false;
   ttsSpeaking = false;
+  if (ttsLipSyncRAF) cancelAnimationFrame(ttsLipSyncRAF);
+  ttsLipSyncRAF = null;
+  const source = currentAudioSource;
+  const settle = settleCurrentAudio;
+  currentAudioSource = null;
+  settleCurrentAudio = null;
+  try {
+    if (source) {
+      source.onended = null;
+      source.stop();
+      source.disconnect();
+    }
+  } catch {}
+  // Always settle the playback Promise even after onended is removed.
+  // This lets the old pump exit and a newer generation begin.
+  settle?.();
   // The server will suppress assistant_end for the interrupted turn,
   // so if we don't reset the bubble pointer here the next reply's
   // chunks would keep appending to the stopped bubble.
+  if (markBubble && currentAssistantBubble) {
+    currentAssistantBubble.classList.add("interrupted");
+  }
   currentAssistantBubble = null;
   avatarStage?.setMouthOpen(0);
   if (faceTracker) faceTracker.paused = false;
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "interrupt" }));
+  if (notifyServer && ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: "interrupt" })); } catch {}
   }
 }
 
-// Toggle mic icon state for visual feedback. It's no longer a button to
-// press; it's just an indicator.
-micBtn.addEventListener("click", (ev) => {
+// Microphone access is opt-in and independently reversible.
+micBtn.addEventListener("click", async (ev) => {
   ev.preventDefault();
-  if (!vadRecorder) return;
-  if (vadRecorder.paused) {
-    vadRecorder.resume();
-    micBtn.classList.remove("muted");
-    statusEl.textContent = "listening for you · just talk";
+  if (vadRecorder || pendingVadRecorder) {
+    stopVoice();
   } else {
-    vadRecorder.pause();
-    micBtn.classList.add("muted");
-    statusEl.textContent = "mic muted — click 🎙️ to resume";
+    await initVoice();
   }
 });
 
 // --- webcam + face tracking ---------------------------------------------
 
+let faceStream = null;
+let pendingFaceTracker = null;
+let faceGeneration = 0;
+let faceInitPromise = null;
+const faceIntervals = new Set();
+
+function setCameraUi(state, detail = "") {
+  const enabled = state === "on";
+  cameraBtn.disabled = state === "starting";
+  cameraBtn.setAttribute("aria-pressed", String(enabled));
+  if (state === "starting") {
+    cameraBtn.textContent = "starting…";
+    cameraBtn.title = "Requesting camera and loading face tracking";
+  } else if (enabled) {
+    cameraBtn.textContent = "camera on";
+    cameraBtn.title = "Disable camera and face tracking";
+  } else {
+    cameraBtn.textContent = state === "error" ? "retry camera" : "camera off";
+    cameraBtn.title = state === "error"
+      ? `Retry camera${detail ? `: ${detail}` : ""}`
+      : "Enable camera and face tracking";
+  }
+  cameraBtn.setAttribute("aria-label", cameraBtn.title);
+}
+
 async function initFace() {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: 480, height: 360 },
-      audio: false,
-    });
-    selfView.srcObject = stream;
-    await new Promise((r) => {
-      if (selfView.readyState >= 2) r();
-      else selfView.addEventListener("loadeddata", r, { once: true });
-    });
-    faceTracker = new FaceTracker(selfView);
-    faceDebugEl.textContent = "face: loading mediapipe…";
-    await faceTracker.start();
-    faceDebugEl.textContent = "face: running";
+  if (faceTracker) return true;
+  if (faceInitPromise) return faceInitPromise;
+  const generation = ++faceGeneration;
+  setCameraUi("starting");
+  const task = (async () => {
+    let localStream = null;
+    let localTracker = null;
+    try {
+      const { FaceTracker } = await import("/face.js");
+      if (generation !== faceGeneration) return false;
+      localStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 480, height: 360 },
+        audio: false,
+      });
+      if (generation !== faceGeneration) {
+        stopTracks(localStream);
+        return false;
+      }
+      faceStream = localStream;
+      selfView.srcObject = localStream;
+      selfView.hidden = false;
+      await waitForVideo(selfView);
+      if (generation !== faceGeneration) return false;
+      localTracker = new FaceTracker(selfView);
+      pendingFaceTracker = localTracker;
+      faceDebugEl.textContent = "face: loading mediapipe…";
+      await localTracker.start();
+      if (generation !== faceGeneration) return false;
+      pendingFaceTracker = null;
+      faceTracker = localTracker;
+      faceDebugEl.textContent = "face: running";
+      setCameraUi("on");
     // The tracker is used PURELY as input to Claude — we no longer
     // mirror the user's expression onto the avatar, because then
     // Iris would just be a copy of your face. She keeps her own
     // idle expression + lip sync when she speaks. The debug overlay
     // still shows the live snapshot so you can tell tracking works.
-    setInterval(() => {
+    faceIntervals.add(setInterval(() => {
       if (!faceTracker) return;
       const snap = faceTracker.snapshot();
       faceDebugEl.textContent =
         `face: ${snap.label} · smile ${snap.smile.toFixed(2)}` +
         ` browUp ${snap.browUp.toFixed(2)} eyes ${snap.eyesClosed.toFixed(2)}` +
         (snap.looking ? "" : " · NO FACE");
-    }, 250);
+    }, 250));
 
     // Eye-contact loop — poll the face snapshot's head position
     // (normalized 0..1 from MediaPipe landmark 1, the nose tip)
@@ -675,20 +935,17 @@ async function initFace() {
     // because the video is mirrored with CSS scaleX(-1). Runs at
     // 8 Hz — more than enough for natural "tracking" feel and
     // cheap since the snapshot is a plain object read.
-    setInterval(() => {
+    faceIntervals.add(setInterval(() => {
       if (!faceTracker || !avatarStage?.app) return;
       const snap = faceTracker.snapshot();
       if (!snap.looking) return;
       const screen = avatarStage.app.renderer.screen;
-      // MediaPipe x is 0 on left, 1 on right (in the video).
-      // After CSS mirror the user's left = screen's right, so we
-      // don't mirror here — driving focus toward the same x as
-      // the user's head feels correct because it matches the
-      // mirror image they see.
-      const fx = snap.headX * screen.width;
+      // The preview is mirrored with CSS, so mirror MediaPipe's raw
+      // camera x coordinate before mapping it to the avatar canvas.
+      const fx = (1 - snap.headX) * screen.width;
       const fy = snap.headY * screen.height;
       avatarStage.setFocus(fx, fy);
-    }, 125);
+    }, 125));
 
     // Leave-and-return detection. Uses hysteresis on *fresh*
     // inferences only: we track snap.seq so one MediaPipe result
@@ -702,7 +959,7 @@ async function initFace() {
     let committedState = null; // "present" | "away" | null
     let lastSeenSeq = -1;
     const THRESHOLD = 2; // 2 fresh inferences of agreement to commit
-    setInterval(() => {
+    faceIntervals.add(setInterval(() => {
       if (!faceTracker || !ws || ws.readyState !== WebSocket.OPEN) return;
       const snap = faceTracker.snapshot();
       // Only act on fresh inferences — otherwise we'd count the
@@ -729,13 +986,86 @@ async function initFace() {
       if (prev === null) return;
       const event = newState === "away" ? "left" : "returned";
       console.log(`[face-transition] ${prev} → ${newState} (${event})`);
-      ws.send(JSON.stringify({ type: "face_transition", event }));
-    }, 600);
-  } catch (err) {
-    console.error("face tracking unavailable:", err);
-    faceDebugEl.textContent = `face: FAILED — ${err.message || err.name}`;
+      try { ws.send(JSON.stringify({ type: "face_transition", event })); } catch {}
+    }, 600));
+      return true;
+    } catch (err) {
+      const isCurrent = generation === faceGeneration;
+      console.error("face tracking unavailable:", err);
+      localTracker?.stop();
+      stopTracks(localStream);
+      if (isCurrent) {
+        clearFaceResources();
+        const detail = err.message || err.name || "unavailable";
+        faceDebugEl.textContent = `face: failed · ${detail}`;
+        setCameraUi("error", detail);
+      }
+      return false;
+    }
+  })();
+  faceInitPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (faceInitPromise === task) faceInitPromise = null;
   }
 }
+
+function clearFaceResources() {
+  for (const id of faceIntervals) clearInterval(id);
+  faceIntervals.clear();
+  const trackers = new Set([faceTracker, pendingFaceTracker]);
+  faceTracker = null;
+  pendingFaceTracker = null;
+  for (const tracker of trackers) {
+    try { tracker?.stop(); } catch {}
+  }
+  stopTracks(faceStream);
+  faceStream = null;
+  try { selfView.pause(); } catch {}
+  selfView.srcObject = null;
+  selfView.hidden = true;
+}
+
+function stopFace({ updateUi = true } = {}) {
+  faceGeneration++;
+  clearFaceResources();
+  if (updateUi) {
+    faceDebugEl.textContent = "camera off";
+    setCameraUi("off");
+  }
+}
+
+function stopTracks(stream) {
+  try {
+    for (const track of stream?.getTracks?.() || []) track.stop();
+  } catch {}
+}
+
+function waitForVideo(video) {
+  if (video.readyState >= 2) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => finish(new Error("camera preview timed out")), 8000);
+    const onLoaded = () => finish();
+    const onError = () => finish(new Error("camera preview failed"));
+    const finish = (err) => {
+      clearTimeout(timeout);
+      video.removeEventListener("loadeddata", onLoaded);
+      video.removeEventListener("error", onError);
+      err ? reject(err) : resolve();
+    };
+    video.addEventListener("loadeddata", onLoaded, { once: true });
+    video.addEventListener("error", onError, { once: true });
+  });
+}
+
+cameraBtn.addEventListener("click", async () => {
+  if (faceTracker || faceStream || pendingFaceTracker) {
+    stopFace();
+  } else {
+    await initFace();
+  }
+});
 
 /**
  * Build (or rebuild) the AvatarStage for the given preset. On the
@@ -744,28 +1074,44 @@ async function initFace() {
  * so we keep the existing PIXI context and avoid a flash of black.
  */
 async function rebuildStageForPreset(presetId) {
-  const gender = presetInfo[presetId]?.gender || "female";
+  const info = presetInfo[presetId] || {};
+  const gender = info.gender || "female";
+  const modelUrl = info.avatarUrl || defaultAvatarUrls[gender] || null;
   if (avatarStage) {
     try {
-      await avatarStage.setPersona(gender);
+      const changed = await avatarStage.setPersona(gender, modelUrl, presetId);
+      if (changed) {
+        committedPresetId = presetId;
+        statusEl.textContent = "avatar ready";
+      }
+      return changed;
     } catch (err) {
       console.warn("setPersona failed:", err);
+      statusEl.textContent = "avatar change failed — keeping previous avatar";
+      return false;
     }
-    return;
   }
+  let nextStage = null;
   try {
-    avatarStage = new AvatarStage(avatarCanvas, {
+    nextStage = new AvatarStage(avatarCanvas, {
       persona: gender,
+      modelUrl,
+      modelKey: presetId,
       modelOverrides: {
         female: defaultAvatarUrls.female || undefined,
         male: defaultAvatarUrls.male || undefined,
       },
     });
-    await avatarStage.init();
-    statusEl.textContent = "avatar ready · click anywhere to start";
+    await nextStage.init();
+    avatarStage = nextStage;
+    committedPresetId = presetId;
+    statusEl.textContent = "avatar ready · mic and camera are opt-in";
+    return true;
   } catch (err) {
+    nextStage?.destroy();
     console.error("avatar init failed:", err);
     statusEl.textContent = "avatar failed to load — text still works";
+    return false;
   }
 }
 
@@ -782,14 +1128,30 @@ async function initAvatar() {
 await populatePresetDropdown();
 
 connect();
-initFace();
 initAvatar();
-// VAD needs a user gesture in most browsers — start it on the first click
-// anywhere, which also unlocks the audio context.
-window.addEventListener(
-  "pointerdown",
-  () => {
-    if (!vadRecorder) initVoice();
-  },
-  { once: true }
-);
+
+window.addEventListener("pagehide", (event) => {
+  shuttingDown = true;
+  socketGeneration++;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  try { ws?.close(1000, "page hidden"); } catch {}
+  ws = null;
+  cancelTtsPlayback({ notifyServer: false, markBubble: true });
+  stopVoice({ updateUi: false });
+  stopFace({ updateUi: false });
+  if (!event.persisted) {
+    avatarStage?.destroy();
+    avatarStage = null;
+    audioCtx?.close?.().catch?.(() => {});
+    audioCtx = null;
+  }
+});
+
+window.addEventListener("pageshow", (event) => {
+  if (!event.persisted) return;
+  shuttingDown = false;
+  setMicUi("off");
+  setCameraUi("off");
+  connect();
+});

@@ -3,6 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cubism.live2d.com https://cdn.jsdelivr.net https://esm.sh; style-src 'self'; img-src 'self' data: blob: https://cdn.jsdelivr.net; media-src 'self' blob:; connect-src 'self' ws: wss: https://cdn.jsdelivr.net https://esm.sh https://storage.googleapis.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
     <title>iris</title>
     <link rel="stylesheet" href="/style.css" />
 
@@ -11,22 +15,51 @@
       Live2D SDK terms — cannot be self-hosted, must be loaded from
       cubism.live2d.com.
     -->
-    <script src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js"></script>
+    <script
+      src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js"
+      integrity="sha384-MeKqhuhBpq1ZqqshjOzqDOQJ/00BuDVdnNeYgPKul9hmgROzmT17WkmUeFJ9Jlrb"
+      crossorigin="anonymous"
+      referrerpolicy="no-referrer"
+    ></script>
 
     <!--
       PIXI.js + pixi-live2d-display (UMD builds). We keep these as
       script tags rather than ESM imports because pixi-live2d-display
       mutates the global PIXI namespace at load time.
     -->
-    <script src="https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js"></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js"
+      integrity="sha384-98eYPI3XO3wKMBW5IUYk3WpffOsMLc+0WSK+ZMutD8S5R6e4E7hKIqFKcdHBLOMB"
+      crossorigin="anonymous"
+      referrerpolicy="no-referrer"
+    ></script>
+    <!-- CSP-safe uniform synchronizer matching PIXI 6.5.10. -->
+    <script
+      src="https://cdn.jsdelivr.net/npm/@pixi/unsafe-eval@6.5.10/dist/browser/unsafe-eval.min.js"
+      integrity="sha384-Xjv1FwK0E0/LgX58dVXMM6kMmey4ZNTI4C+/jr+UtJonvG9M6JBFSDRFCS8uj6Kv"
+      crossorigin="anonymous"
+      referrerpolicy="no-referrer"
+    ></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js"
+      integrity="sha384-x73Ez+8Lf2UpkuWDPMvQ/T8scXzifx3geDffp4EdBI2/r/z+NlTxlHA5xySHOP7n"
+      crossorigin="anonymous"
+      referrerpolicy="no-referrer"
+    ></script>
   </head>
   <body>
     <main>
       <div id="stage">
         <canvas id="avatar"></canvas>
-        <video id="self-view" autoplay muted playsinline></video>
-        <div id="face-debug">face: initializing…</div>
+        <video id="self-view" autoplay muted playsinline hidden></video>
+        <div id="face-debug">camera off</div>
+        <button
+          id="camera"
+          type="button"
+          aria-label="Enable camera and face tracking"
+          aria-pressed="false"
+          title="Enable camera and face tracking"
+        >camera off</button>
       </div>
 
       <section id="chat">
@@ -41,7 +74,13 @@
             placeholder="跟我说说话…"
             autocomplete="off"
           />
-          <button id="mic" type="button" aria-label="hold to talk" title="Hold to talk">🎙️</button>
+          <button
+            id="mic"
+            type="button"
+            aria-label="Enable microphone and voice activity detection"
+            aria-pressed="false"
+            title="Enable microphone and voice activity detection"
+          >mic off</button>
           <select id="lang" title="Speech recognition language">
             <option value="auto">Auto</option>
             <option value="en">English</option>

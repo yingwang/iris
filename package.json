@@ -5,14 +5,18 @@
   "type": "module",
   "main": "server/index.js",
   "scripts": {
+    "audit": "npm audit --omit=dev --audit-level=high",
+    "check": "npm run check:syntax && npm test",
+    "check:syntax": "node scripts/check-syntax.mjs",
     "dev": "node --watch server/index.js",
-    "start": "node server/index.js"
+    "start": "node server/index.js",
+    "test": "node --test scripts/tests/*.test.js"
   },
   "dependencies": {
-    "@fastify/static": "^8.0.2",
-    "@fastify/websocket": "^11.0.1",
-    "fastify": "^5.1.0",
-    "sherpa-onnx-node": "^1.12.36"
+    "@fastify/static": "10.1.3",
+    "@fastify/websocket": "11.3.0",
+    "fastify": "5.12.1",
+    "sherpa-onnx-node": "1.13.6"
   },
   "engines": {
     "node": ">=20"

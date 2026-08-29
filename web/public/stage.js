@@ -27,13 +27,21 @@
 // it bypasses our analyser pipeline.
 const MODELS = {
   female:
-    "https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display/test/assets/haru/haru_greeter_t03.model3.json",
+    "https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display@31317b37d5e22955a44d5b11f37f421e94a11269/test/assets/haru/haru_greeter_t03.model3.json",
   male:
-    "https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@develop/Samples/Resources/Natori/Natori.model3.json",
+    "https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@b1de66b0b1f1cb881d95fb6158622aeb6a2827bd/Samples/Resources/Natori/Natori.model3.json",
 };
 
 export class AvatarStage {
-  constructor(canvasEl, { persona = "female", modelOverrides = {} } = {}) {
+  constructor(
+    canvasEl,
+    {
+      persona = "female",
+      modelOverrides = {},
+      modelUrl = null,
+      modelKey = persona,
+    } = {}
+  ) {
     this.canvasEl = canvasEl;
     this.app = null;
     this.model = null;
@@ -45,6 +53,12 @@ export class AvatarStage {
       female: modelOverrides.female || MODELS.female,
       male: modelOverrides.male || MODELS.male,
     };
+    this.initialModelUrl = modelUrl;
+    this.initialModelKey = modelKey;
+    this.currentModelUrl = null;
+    this.modelKey = null;
+    this.loadGeneration = 0;
+    this.destroyed = false;
     this.ready = false;
     this.externalMouth = 0;
     this.externalSmile = 0;
@@ -59,6 +73,7 @@ export class AvatarStage {
   }
 
   async init() {
+    this.destroyed = false;
     const PIXI = window.PIXI;
     if (!PIXI || !PIXI.live2d) {
       throw new Error("PIXI or pixi-live2d-display not loaded");
@@ -74,7 +89,12 @@ export class AvatarStage {
       antialias: true,
     });
 
-    await this.#loadModel(this.persona);
+    const loaded = await this.#loadModel(
+      this.persona,
+      this.initialModelUrl,
+      this.initialModelKey
+    );
+    if (!loaded) throw new Error("avatar load cancelled");
 
     // Fit to canvas, and re-fit whenever the stage element changes
     // size — not just on window resize, because the grid cell can
@@ -98,29 +118,39 @@ export class AvatarStage {
    * replacing whatever's currently there. Used both on first init and
    * when the user switches the persona dropdown live.
    */
-  async #loadModel(personaKey) {
+  async #loadModel(personaKey, modelUrl = null, modelKey = personaKey) {
     const PIXI = window.PIXI;
-    const url = this.modelUrls[personaKey] || this.modelUrls.female;
-
-    // Tear down the previous model if present.
-    if (this.model) {
-      try {
-        this.app.stage.removeChild(this.model);
-        this.model.destroy();
-      } catch (err) {
-        console.warn("failed to destroy previous model:", err);
-      }
-      this.model = null;
-    }
-
+    const url = resolveModelUrl(
+      modelUrl || this.modelUrls[personaKey] || this.modelUrls.female
+    );
+    const generation = ++this.loadGeneration;
+    let nextModel;
     try {
-      this.model = await PIXI.live2d.Live2DModel.from(url);
+      nextModel = await PIXI.live2d.Live2DModel.from(url);
     } catch (err) {
       console.error("Failed to load Live2D model:", err);
       throw err;
     }
 
-    this.app.stage.addChild(this.model);
+    // Persona changes can overlap slow network loads. Only the newest
+    // request may commit, and the old visible model stays intact until
+    // its replacement has fully loaded.
+    if (generation !== this.loadGeneration || this.destroyed || !this.app) {
+      try { nextModel.destroy(); } catch {}
+      return false;
+    }
+
+    const previousModel = this.model;
+    this.model = nextModel;
+    this.app.stage.addChild(nextModel);
+    if (previousModel) {
+      try {
+        this.app.stage.removeChild(previousModel);
+        previousModel.destroy();
+      } catch (err) {
+        console.warn("failed to destroy previous model:", err);
+      }
+    }
 
     // Force our lip-sync parameter write to run AFTER the motion
     // manager's own per-frame update. Without this, motion files
@@ -408,12 +438,21 @@ export class AvatarStage {
     this.startIdleLoop();
 
     this.persona = personaKey;
+    this.modelKey = modelKey;
+    this.currentModelUrl = url;
+    return true;
   }
 
   /** Swap to a different persona's avatar live, without a reload. */
-  async setPersona(personaKey) {
-    if (!this.ready || this.persona === personaKey) return;
-    await this.#loadModel(personaKey);
+  async setPersona(personaKey, modelUrl = null, modelKey = personaKey) {
+    const resolvedUrl = resolveModelUrl(
+      modelUrl || this.modelUrls[personaKey] || this.modelUrls.female
+    );
+    if (!this.ready) throw new Error("avatar stage is not ready");
+    if (this.modelKey === modelKey && this.currentModelUrl === resolvedUrl) {
+      return true;
+    }
+    return this.#loadModel(personaKey, resolvedUrl, modelKey);
   }
 
   /**
@@ -423,6 +462,8 @@ export class AvatarStage {
    * times.
    */
   destroy() {
+    this.destroyed = true;
+    this.loadGeneration++;
     try {
       this.resizeObserver?.disconnect();
     } catch {}
@@ -524,23 +565,24 @@ export class AvatarStage {
    * non-Idle motion groups first (TapBody etc.) and fall back to
    * a fresh random Idle re-trigger when none exist.
    */
-  playSpeakingMotion() {
-    if (!this.model) return;
+  async playSpeakingMotion() {
+    if (!this.model) return false;
     const groups = ["TapBody", "Tap", "TapHead", "Body", "Speak"];
     for (const g of groups) {
       try {
         const ret = this.model.motion(g, undefined, 2);
-        // pixi-live2d-display returns a Promise<boolean> or
-        // boolean depending on version; any truthy/pending value
-        // means the group existed.
-        if (ret) return;
+        // pixi-live2d-display returns Promise<boolean> in current
+        // versions. Await it before trying the next group so a
+        // rejected or false result is not mistaken for success.
+        if (await Promise.resolve(ret)) return true;
       } catch {}
     }
     // Fallback: re-trigger idle at a slightly higher priority so
     // the current idle restarts with a fresh random pick.
     try {
-      this.model.motion("Idle", undefined, 2);
+      return Boolean(await Promise.resolve(this.model.motion("Idle", undefined, 2)));
     } catch {}
+    return false;
   }
 
   /**
@@ -715,4 +757,15 @@ export class AvatarStage {
 function clamp01(x) {
   if (!Number.isFinite(x)) return 0;
   return Math.max(0, Math.min(1, x));
+}
+
+function resolveModelUrl(value) {
+  const url = new URL(value, window.location.href);
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new Error("avatar model URL must use HTTP or HTTPS");
+  }
+  if (!url.pathname.toLowerCase().endsWith(".model3.json")) {
+    throw new Error("avatar URL must point to a Cubism .model3.json file");
+  }
+  return url.href;
 }

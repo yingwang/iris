@@ -17,7 +17,23 @@
  * enough on its own.
  */
 
-import { MicVAD } from "https://esm.sh/@ricky0123/vad-web@0.0.24";
+const VAD_MODULE_URL = "https://esm.sh/@ricky0123/vad-web@0.0.24";
+let micVadModulePromise = null;
+
+async function loadMicVAD() {
+  if (!micVadModulePromise) {
+    micVadModulePromise = import(VAD_MODULE_URL).catch((err) => {
+      // A transient CDN failure must not poison every later retry.
+      micVadModulePromise = null;
+      throw err;
+    });
+  }
+  const mod = await micVadModulePromise;
+  if (typeof mod.MicVAD?.new !== "function") {
+    throw new Error("voice detector module is unavailable");
+  }
+  return mod.MicVAD;
+}
 
 const TARGET_SR = 16000;
 
@@ -29,10 +45,13 @@ export class VADRecorder {
     this.onVolume = onVolume ?? (() => {});
     this.vad = null;
     this.paused = false;
+    this.generation = 0;
   }
 
   async start() {
-    this.vad = await MicVAD.new({
+    const generation = ++this.generation;
+    const MicVAD = await loadMicVAD();
+    const vad = await MicVAD.new({
       // Silero params tuned for a live video-call feel that doesn't
       // get tripped by background noise or TTS echo. Bumping
       // positiveSpeechThreshold and minSpeechFrames makes false
@@ -72,7 +91,12 @@ export class VADRecorder {
         this.onVolume(probs.isSpeech ?? 0);
       },
     });
-    this.vad.start();
+    if (generation !== this.generation) {
+      destroyVad(vad);
+      return;
+    }
+    this.vad = vad;
+    await Promise.resolve(vad.start());
   }
 
   pause() {
@@ -88,12 +112,22 @@ export class VADRecorder {
   }
 
   stop() {
-    if (this.vad) {
-      this.vad.pause();
-      this.vad.destroy();
-      this.vad = null;
-    }
+    this.generation++;
+    const vad = this.vad;
+    this.vad = null;
+    this.paused = false;
+    destroyVad(vad);
   }
+}
+
+function destroyVad(vad) {
+  if (!vad) return;
+  try { vad.pause?.(); } catch {}
+  try {
+    const stream = vad.stream || vad._stream;
+    for (const track of stream?.getTracks?.() || []) track.stop();
+  } catch {}
+  try { vad.destroy?.(); } catch {}
 }
 
 function encodeWav(samples, sampleRate) {

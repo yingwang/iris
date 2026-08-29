@@ -16,7 +16,7 @@
 
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import Fastify from "fastify";
 import fastifyStatic from "@fastify/static";
@@ -40,6 +40,29 @@ import {
   VOICE_PRESETS,
   DEFAULT_PRESET,
 } from "./tts.js";
+import {
+  isAllowedWebSocketOrigin,
+  hasValidWebSocketToken,
+  mayIssueWebSocketCookie,
+  websocketCookie,
+} from "./security.js";
+import {
+  ConcurrencyLimiter,
+  OrderedTaskQueue,
+  QueueClosedError,
+  QueueLimitError,
+  SlidingWindowRateLimiter,
+  MAX_INBOUND_TASKS,
+  MAX_STT_CONCURRENCY,
+  MAX_TURN_TASKS,
+  MAX_USER_REQUESTS_PER_MINUTE,
+  MAX_WS_PAYLOAD_BYTES,
+  MAX_SETTINGS_BYTES,
+  decodeAudioBase64,
+  validateSettingsContent,
+  validateUserText,
+} from "./limits.js";
+import { createRememberStream } from "./streams.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
@@ -101,27 +124,6 @@ function stripForSpeech(text) {
     // Collapse whitespace runs introduced by stripping.
     .replace(/\s{2,}/g, " ")
     .trim();
-}
-
-/**
- * Strip and collect <remember>…</remember> blocks from a text
- * fragment. Returns { text, facts } where `text` has the blocks
- * removed and `facts` is the list of saved-fact strings. Handles
- * multiple blocks per chunk but not split tags — the caller
- * (createExpressionStream) is already buffering incomplete `<…`
- * tails so by the time we run, tags are either whole or absent.
- */
-function extractRememberBlocks(text) {
-  const facts = [];
-  const stripped = text.replace(
-    /<remember>([\s\S]*?)<\/remember>/gi,
-    (_m, inner) => {
-      const fact = inner.trim();
-      if (fact) facts.push(fact);
-      return "";
-    }
-  );
-  return { text: stripped, facts };
 }
 
 /**
@@ -247,36 +249,51 @@ function withExpression(userText, expression, prevLabel) {
   return `[${parts.join(", ")}.] ${userText}`;
 }
 
-const app = Fastify({ logger: true });
+const websocketToken = randomBytes(32).toString("base64url");
+const sttLimiter = new ConcurrencyLimiter(MAX_STT_CONCURRENCY, 16);
+let activeConnection = null;
 
-await app.register(fastifyWebsocket);
+export const app = Fastify({
+  logger: true,
+  bodyLimit: MAX_SETTINGS_BYTES + 1024,
+});
+
+await app.register(fastifyWebsocket, {
+  options: { maxPayload: MAX_WS_PAYLOAD_BYTES },
+});
 await app.register(fastifyStatic, {
   root: join(__dirname, "..", "web", "public"),
   prefix: "/",
 });
 
-// --- settings API ------------------------------------------------------
-//
-// Read/write endpoints for the browser settings panel. All three files
-// live at the project root and are user-editable:
-//
-//   /api/config           GET — returns {persona, memory, sessionId}
-//   /api/persona          POST {content} — overwrite persona.md (empty clears)
-//   /api/memory           POST {content} — overwrite memory.md (empty clears)
-//   /api/session/reset    POST — generate a new session id, forgetting history
+function trustedMutation(req, reply) {
+  if (
+    !isAllowedWebSocketOrigin(req.headers) ||
+    !hasValidWebSocketToken(req.headers, websocketToken)
+  ) {
+    reply.code(403).send({ error: "forbidden" });
+    return false;
+  }
+  return true;
+}
 
-app.get("/api/config", async () => {
-  // Project preset metadata to the client in a UI-friendly shape:
-  // id, label, and gender (so the client can decide which avatar
-  // to load when the preset changes).
+function settingsError(reply, error) {
+  const clientError = error instanceof TypeError || error instanceof RangeError;
+  reply.code(clientError ? 400 : 500);
+  return { error: error.message || String(error) };
+}
+
+app.get("/api/config", async (req, reply) => {
+  if (!mayIssueWebSocketCookie(req.headers)) {
+    reply.code(403);
+    return { error: "forbidden" };
+  }
+  reply.header("cache-control", "no-store");
+  reply.header("set-cookie", websocketCookie(websocketToken));
   const presets = Object.entries(VOICE_PRESETS).map(([id, cfg]) => ({
     id,
     label: cfg.label,
     gender: cfg.gender,
-    // Optional per-preset avatar URL override. When present it
-    // wins over the gender-based default; if the URL ends in an
-    // image extension the client uses PortraitStage instead of
-    // Live2D.
     avatarUrl: cfg.avatarUrl || null,
   }));
   return {
@@ -285,464 +302,392 @@ app.get("/api/config", async () => {
     sessionId: readSessionId(),
     presets,
     defaultPreset: DEFAULT_PRESET,
-    // Avatar model URLs, overridable via env so the user can drop
-    // in a custom Cubism 4 model (for example a 古风 Chinese
-    // character from a community marketplace) without touching any
-    // code. Empty string means "use the client's built-in default".
     avatarFemaleUrl: process.env.IRIS_AVATAR_FEMALE_URL || "",
     avatarMaleUrl: process.env.IRIS_AVATAR_MALE_URL || "",
   };
 });
 
 app.post("/api/persona", async (req, reply) => {
-  const content = typeof req.body?.content === "string" ? req.body.content : "";
+  if (!trustedMutation(req, reply)) return reply;
   try {
+    const content = validateSettingsContent(req.body?.content);
     writePersona(content);
-    // Persona is baked into Claude's session prompt at creation,
-    // so changing it forces a session reset on every active
-    // connection. The bus listener in ClaudeSession handles that
-    // by regenerating its session id and rebuilding the prompt.
     settingsBus.emit("persona-changed");
     return { ok: true, persona: readPersona(), reset: true };
-  } catch (err) {
-    reply.code(500);
-    return { error: err.message };
+  } catch (error) {
+    return settingsError(reply, error);
   }
 });
 
 app.post("/api/memory", async (req, reply) => {
-  const content = typeof req.body?.content === "string" ? req.body.content : "";
+  if (!trustedMutation(req, reply)) return reply;
   try {
+    const content = validateSettingsContent(req.body?.content);
     writeMemory(content);
-    // Memory updates are injected as an in-turn prefix next time
-    // the user speaks, so history is preserved. No session reset.
     settingsBus.emit("memory-changed");
     return { ok: true, memory: readMemory() };
-  } catch (err) {
-    reply.code(500);
-    return { error: err.message };
+  } catch (error) {
+    return settingsError(reply, error);
   }
 });
 
-app.post("/api/session/reset", async () => {
-  const id = randomUUID();
-  writeSessionId(id);
-  // Reset every active session so the new id takes effect
-  // immediately rather than on the next server restart.
-  settingsBus.emit("persona-changed");
-  return { ok: true, sessionId: id };
+app.post("/api/session/reset", async (req, reply) => {
+  if (!trustedMutation(req, reply)) return reply;
+  const sessionId = randomUUID();
+  writeSessionId(sessionId);
+  settingsBus.emit("session-reset", sessionId);
+  return { ok: true, sessionId };
 });
 
-app.get("/ws", { websocket: true }, (socket, req) => {
-  const session = new ClaudeSession();
-  app.log.info({ sessionId: session.sessionId }, "client connected");
-
-  // Per-connection voice preferences. Sent by the client on connect
-  // and whenever the user changes a dropdown. `preset` is one of
-  // VOICE_PRESETS (e.g. "female-xiaoxiao", "male-yunze"), `rate` is
-  // the edge-tts speed offset in percent (-50..+50).
-  const voicePrefs = { preset: DEFAULT_PRESET, rate: null };
-
-  // Last face label we saw for this connection. Used by
-  // withExpression to describe face changes as transitions
-  // ("just shifted from neutral to smiling") so Claude reacts to
-  // them instead of treating each turn's label as an independent
-  // static state.
-  let lastFaceLabel = null;
-
-  // True while an assistant turn is actively streaming through
-  // streamAssistantTurn. Used to serialize ambient / face-transition
-  // triggered turns so they don't collide with user turns.
-  let turnInFlight = false;
-
-  // Promise chain serializing turns against the underlying
-  // ClaudeSession. The session only supports one in-flight turn at a
-  // time — two concurrent session.send() calls would overwrite each
-  // other's turnSink and silently drop the second reply — so we pipe
-  // every turn (user, greeting, ambient, face transition) through
-  // queueTurn() which awaits the previous one before starting the
-  // next. pendingTurns counts queued-or-running turns so face /
-  // ambient triggers can skip when there's already work pending
-  // instead of piling on.
-  let turnChain = Promise.resolve();
-  let pendingTurns = 0;
-  const queueTurn = (prompt) => {
-    pendingTurns++;
-    const next = turnChain
-      .catch(() => {}) // a failed turn shouldn't poison the chain
-      .then(() => streamAssistantTurn(prompt))
-      .finally(() => {
-        pendingTurns--;
-      });
-    turnChain = next;
-    return next;
+const normalizeExpression = (value) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const labels = new Set([
+    "neutral",
+    "smiling",
+    "laughing",
+    "frowning",
+    "surprised",
+    "eyes closed",
+    "mouth open",
+    "looking away",
+  ]);
+  const number = (input) =>
+    Number.isFinite(input) ? Math.max(0, Math.min(1, input)) : 0;
+  return {
+    looking: value.looking !== false,
+    label: labels.has(value.label) ? value.label : "neutral",
+    smile: number(value.smile),
+    browUp: number(value.browUp),
+    browDown: number(value.browDown),
+    eyesClosed: number(value.eyesClosed),
+    mouthOpen: number(value.mouthOpen),
   };
+};
 
-  // Timestamp of the last time the user actually said or typed
-  // something. Used by the ambient check-in timer to decide when
-  // to nudge iris into saying something during a long silence.
-  let lastUserActivityAt = Date.now();
-
-  const send = (obj) => socket.send(JSON.stringify(obj));
-
-  /**
-   * When the client tells us the user has started talking over iris, we
-   * need to stop emitting. Set a flag the streaming loop checks, kill the
-   * live Claude subprocess, and notify the browser so it can flush its
-   * audio queue.
-   */
-  let interruptedAt = 0;
-  const interruptCurrent = () => {
-    interruptedAt = Date.now();
-    session.cancel();
-    send({ type: "interrupted" });
-  };
-
-  /**
-   * Stream an assistant turn: forward text chunks as they arrive, and when
-   * a sentence-ending punctuation appears, flush the buffered text through
-   * `say` and ship the resulting WAV to the browser. The client plays WAV
-   * blobs in order, so iris starts speaking before Claude finishes writing.
-   */
-  const streamAssistantTurn = async (userText) => {
-    turnInFlight = true;
-    app.log.info({ prompt: userText.slice(0, 200) }, "→ claude");
-    const turnStartedAt = Date.now();
-    const isInterrupted = () => interruptedAt > turnStartedAt;
-    const exprStream = createExpressionStream();
-    let buffer = "";
-    let full = "";
-
-    // Minimum chars before we'll flush on a weak boundary (comma).
-    // Keeps us from shipping 2-character TTS chunks while Claude is
-    // still writing. Tuned down from 12 → 6: iris's first audible
-    // chunk lands several hundred ms sooner, which the user feels as
-    // reply latency. Short clauses synthesize fine in edge-tts.
-    const MIN_COMMA_FLUSH = 6;
-    const flush = async (force = false) => {
-      if (!buffer.trim()) return;
-      let cut = buffer.length;
-      if (!force) {
-        // Prefer strong sentence terminators (. ! ? 。 ！ ？) if any.
-        const strong = buffer.match(/[。！？!?]\s*/g);
-        if (strong) {
-          const last = buffer.lastIndexOf(strong[strong.length - 1]);
-          cut = last + strong[strong.length - 1].length;
-        } else if (buffer.length >= MIN_COMMA_FLUSH) {
-          // Fall back to commas / semicolons for lower latency: ship
-          // the first phrase immediately while Claude keeps typing.
-          const weak = buffer.match(/[，,;:]\s*/g);
-          if (!weak) return;
-          const last = buffer.lastIndexOf(weak[weak.length - 1]);
-          cut = last + weak[weak.length - 1].length;
-        } else {
-          return;
-        }
+app.get(
+  "/ws",
+  {
+    websocket: true,
+    preValidation: async (req, reply) => {
+      if (
+        !isAllowedWebSocketOrigin(req.headers) ||
+        !hasValidWebSocketToken(req.headers, websocketToken)
+      ) {
+        return reply.code(403).send({ error: "forbidden" });
       }
-      const piece = buffer.slice(0, cut).trim();
-      buffer = buffer.slice(cut);
-      if (isInterrupted()) return;
-      const speakable = stripForSpeech(piece);
-      if (!speakable) return;
+    },
+  },
+  (socket) => {
+    const connection = { socket };
+    if (activeConnection?.socket?.readyState === 1) {
+      activeConnection.socket.close(4001, "opened in another tab");
+    }
+    activeConnection = connection;
+
+    const session = new ClaudeSession();
+    const inboundQueue = new OrderedTaskQueue(MAX_INBOUND_TASKS);
+    const turnQueue = new OrderedTaskQueue(MAX_TURN_TASKS);
+    const requestLimiter = new SlidingWindowRateLimiter(
+      MAX_USER_REQUESTS_PER_MINUTE,
+      60_000
+    );
+    const voicePrefs = { preset: DEFAULT_PRESET, rate: null };
+    let active = true;
+    let lastFaceLabel = null;
+    let lastUserActivityAt = Date.now();
+    let turnGeneration = 0;
+    let ttsController = null;
+    let greetTimer = null;
+
+    app.log.info({ sessionId: session.sessionId }, "client connected");
+
+    const isActive = () => active && socket.readyState === 1;
+    const send = (message) => {
+      if (!isActive()) return false;
       try {
-        const wav = await synthesize(speakable, {
-          language: guessLanguage(speakable),
-          preset: voicePrefs.preset,
-          ...(voicePrefs.rate != null ? { rate: voicePrefs.rate } : {}),
-        });
-        if (isInterrupted()) return; // user started talking while TTS was synthesizing
-        if (wav.length > 0) {
-          send({ type: "tts_audio", data: wav.toString("base64") });
-        }
-      } catch (err) {
-        app.log.warn({ err: err.message }, "tts failed");
+        socket.send(JSON.stringify(message));
+        return true;
+      } catch {
+        return false;
       }
     };
 
-    for await (const chunk of session.send(userText)) {
-      if (isInterrupted()) break;
-      // Run the raw Claude chunk through the expression processor:
-      // strips <expr:...> tags, hides <expr:thinking> reasoning
-      // blocks, and tells us which mood cues to forward. Only the
-      // returned `text` ever reaches the chat bubble or TTS.
-      const { text: exprCleaned, cues } = exprStream.push(chunk);
-      for (const name of cues) {
-        app.log.info({ mood: name }, "avatar expression");
-        send({ type: "avatar_expression", name });
-      }
-      // Then peel off any <remember>…</remember> facts before
-      // anything reaches the bubble or the TTS. Each fact is
-      // appended to memory.md and forwarded to the client as a
-      // lightweight "memory_saved" notification so the UI can
-      // surface it.
-      const { text: rememberCleaned, facts } =
-        extractRememberBlocks(exprCleaned);
+    const saveFacts = (facts) => {
       for (const fact of facts) {
         try {
           appendMemory(fact);
           send({ type: "memory_saved", text: fact });
           app.log.info({ fact }, "memory saved");
-        } catch (err) {
-          app.log.warn({ err: err.message }, "failed to save memory");
+        } catch (error) {
+          app.log.warn({ err: error.message }, "failed to save memory");
         }
       }
-      // Strip emoji and stage directions from the displayable text
-      // BEFORE it reaches the chat bubble. The user asked for
-      // emotions to be shown via the avatar rather than as inline
-      // markers, so neither 😊 nor "(smiles)" should ever appear
-      // in the transcript. TTS also runs this via stripForSpeech
-      // which wraps stripDisplayClutter internally.
-      const cleaned = stripDisplayClutter(rememberCleaned);
-      if (cleaned) {
-        send({ type: "assistant_chunk", text: cleaned });
-        full += cleaned;
-        buffer += cleaned;
-      }
-      // Try to emit speech as sentences complete (non-blocking flush
-      // semantics: we await but it's usually sub-second per sentence).
-      await flush(false);
-    }
-    // Drain any trailing text the processor was holding for tag
-    // completion. If we were mid-thinking-block, that partial is
-    // dropped.
-    const tail = exprStream.flush();
-    if (tail && !isInterrupted()) {
-      send({ type: "assistant_chunk", text: tail });
-      full += tail;
-      buffer += tail;
-    }
-    if (!isInterrupted()) {
-      await flush(true);
-    }
-    // Only signal end-of-turn for turns that actually completed.
-    // Interrupted turns already triggered an `interrupted` message
-    // when cancel() fired; emitting a stale assistant_end here races
-    // the next turn and can split its transcript bubble in half.
-    if (!isInterrupted()) {
-      // Zero-text turns — Claude produced no visible prose, which
-      // usually means she filled the reply with an <expr:thinking>
-      // scratchpad (the processor hides those) or emitted only
-      // <expr:...> cues and <remember> tags. To the user this looks
-      // like iris just ignored them. Surface a visible error bubble
-      // so they can retry instead of staring at silence.
-      if (!full.trim()) {
-        app.log.warn(
-          { prompt: userText.slice(0, 120) },
-          "assistant turn produced no visible text — likely hidden inside <expr:thinking>"
-        );
-        send({
-          type: "assistant_chunk",
-          text: "（我走神了，再说一遍？）",
-        });
-      }
-      send({ type: "assistant_end" });
-    }
-    turnInFlight = false;
-    return full;
-  };
+    };
 
-  socket.on("message", async (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return send({ type: "error", message: "invalid json" });
-    }
+    const streamAssistantTurn = async (userText) => {
+      if (!isActive()) throw new QueueClosedError();
+      const generation = turnGeneration;
+      const controller = new AbortController();
+      ttsController = controller;
+      const interrupted = () =>
+        !isActive() || generation !== turnGeneration || controller.signal.aborted;
+      const exprStream = createExpressionStream();
+      const rememberStream = createRememberStream();
+      let buffer = "";
+      let full = "";
 
-    if (msg.type === "interrupt") {
-      interruptCurrent();
-      return;
-    }
+      app.log.info({ prompt: userText.slice(0, 200) }, "→ claude");
 
-    // Face transition events from the client's leave/return
-    // detector. Triggers a short check-in turn so iris notices
-    // when the user steps out of view or comes back.
-    if (msg.type === "face_transition") {
-      if (pendingTurns > 0) return; // don't clobber an active / queued reply
-      const prompt =
-        msg.event === "left"
-          ? "[System: The user just stepped out of the camera view. " +
-            "Say one short line noticing it casually, like 'where'd you " +
-            "go' or '殿下去哪了'. Don't be clingy — one line only, match " +
-            "your persona's voice.]"
-          : "[System: The user just came back into the camera view after " +
-            "being away. Welcome them back in one short warm line. Match " +
-            "your persona's voice. One line only.]";
+      const consume = (rawText, cues = []) => {
+        for (const name of cues) send({ type: "avatar_expression", name });
+        const remembered = rememberStream.push(rawText);
+        saveFacts(remembered.facts);
+        const cleaned = stripDisplayClutter(remembered.text);
+        if (cleaned && !interrupted()) {
+          send({ type: "assistant_chunk", text: cleaned });
+          full += cleaned;
+          buffer += cleaned;
+        }
+      };
+
+      const flushSpeech = async (force = false) => {
+        if (!buffer.trim() || interrupted()) return;
+        let cut = buffer.length;
+        if (!force) {
+          const strong = buffer.match(/[。！？!?]\s*/g);
+          const weak = buffer.match(/[，,;:]\s*/g);
+          const boundary = strong?.at(-1) || (buffer.length >= 6 ? weak?.at(-1) : null);
+          if (!boundary) return;
+          cut = buffer.lastIndexOf(boundary) + boundary.length;
+        }
+        const piece = stripForSpeech(buffer.slice(0, cut));
+        buffer = buffer.slice(cut);
+        if (!piece || interrupted()) return;
+        try {
+          const audio = await synthesize(piece, {
+            language: guessLanguage(piece),
+            preset: voicePrefs.preset,
+            ...(voicePrefs.rate == null ? {} : { rate: voicePrefs.rate }),
+            signal: controller.signal,
+          });
+          if (!interrupted() && audio.length) {
+            send({ type: "tts_audio", data: audio.toString("base64") });
+          }
+        } catch (error) {
+          if (error.name !== "AbortError") {
+            app.log.warn({ err: error.message }, "tts failed");
+          }
+        }
+      };
+
       try {
+        for await (const chunk of session.send(userText)) {
+          if (interrupted()) break;
+          const parsed = exprStream.push(chunk);
+          consume(parsed.text, parsed.cues);
+          await flushSpeech(false);
+        }
+        if (!interrupted()) {
+          consume(exprStream.flush());
+          rememberStream.flush();
+          await flushSpeech(true);
+        }
+        if (!interrupted()) {
+          if (!full.trim()) {
+            send({ type: "assistant_chunk", text: "（我走神了，再说一遍？）" });
+          }
+          send({ type: "assistant_end" });
+        }
+        return full;
+      } finally {
+        if (ttsController === controller) ttsController = null;
+      }
+    };
+
+    const queueTurn = (prompt) =>
+      turnQueue.enqueue(() => {
+        if (!isActive()) throw new QueueClosedError();
+        return streamAssistantTurn(prompt);
+      });
+
+    const interruptCurrent = () => {
+      turnGeneration += 1;
+      ttsController?.abort();
+      session.cancel();
+      send({ type: "interrupted" });
+    };
+
+    const updateFaceState = (expression) => {
+      if (expression?.looking === false) lastFaceLabel = "looking away";
+      else if (expression?.label) lastFaceLabel = expression.label;
+    };
+
+    const handleInbound = async (message) => {
+      if (!isActive()) throw new QueueClosedError();
+
+      if (message.type === "config") {
+        await turnQueue.enqueue(async () => {
+          if (!isActive()) throw new QueueClosedError();
+          if (typeof message.preset === "string" && VOICE_PRESETS[message.preset]) {
+            voicePrefs.preset = message.preset;
+            session.setPreset(message.preset);
+          }
+          if (Number.isFinite(message.rate)) {
+            voicePrefs.rate = Math.max(-50, Math.min(50, Math.round(message.rate)));
+          }
+          if (["sonnet", "opus", "haiku"].includes(message.model)) {
+            session.setModel(message.model);
+          }
+          app.log.info({ voicePrefs, model: session.model }, "config updated");
+        });
+        return;
+      }
+
+      if (message.type === "face_transition") {
+        if (!["left", "returned"].includes(message.event)) {
+          throw new TypeError("invalid face transition");
+        }
+        if (turnQueue.pending > 0) return;
+        const prompt = message.event === "left"
+          ? "[System: The user just stepped out of camera view. Notice it casually in one short line.]"
+          : "[System: The user just returned to camera view. Welcome them back warmly in one short line.]";
         await queueTurn(prompt);
-      } catch (err) {
-        app.log.warn({ err: err.message }, "face transition turn failed");
+        return;
       }
-      return;
-    }
 
-    // Lightweight config updates — the client pings this whenever
-    // the user changes a dropdown. Survives for the lifetime of the
-    // websocket connection.
-    if (msg.type === "config") {
-      if (typeof msg.preset === "string" && VOICE_PRESETS[msg.preset]) {
-        voicePrefs.preset = msg.preset;
-        // Tell the Claude session about the preset change so the
-        // embodiment block (and therefore Claude's self-image) gets
-        // updated. setPreset() is a no-op if the preset didn't
-        // actually change, otherwise it resets the session so the
-        // new prompt takes effect on the next turn.
-        session.setPreset(msg.preset);
-      }
-      if (typeof msg.rate === "number") {
-        voicePrefs.rate = Math.max(-50, Math.min(50, Math.round(msg.rate)));
-      }
-      if (
-        typeof msg.model === "string" &&
-        ["sonnet", "opus", "haiku"].includes(msg.model)
-      ) {
-        // Changing the underlying Claude model also forces a
-        // session reset because --resume can't cross model
-        // boundaries cleanly. History is lost but the next reply
-        // uses the newly picked model.
-        session.setModel(msg.model);
-      }
-      app.log.info({ voicePrefs, model: session.model }, "config updated");
-      return;
-    }
-
-    if (msg.type === "user_text" && typeof msg.text === "string") {
-      try {
+      const expression = normalizeExpression(message.expression);
+      if (message.type === "user_text") {
         lastUserActivityAt = Date.now();
-        const userInput = withExpression(
-          msg.text,
-          msg.expression,
-          lastFaceLabel
-        );
-        if (msg.expression?.label) lastFaceLabel = msg.expression.label;
-        else if (msg.expression?.looking === false)
-          lastFaceLabel = "looking away";
-        await queueTurn(userInput);
-      } catch (err) {
-        app.log.error(err);
-        send({ type: "error", message: err.message || String(err) });
+        const text = validateUserText(message.text);
+        const prompt = withExpression(text, expression, lastFaceLabel);
+        updateFaceState(expression);
+        await queueTurn(prompt);
+        return;
       }
-      return;
-    }
 
-    if (msg.type === "user_audio" && typeof msg.data === "string") {
-      try {
+      if (message.type === "user_audio") {
         lastUserActivityAt = Date.now();
-        const wav = Buffer.from(msg.data, "base64");
+        const language = message.language ?? "auto";
+        if (!["auto", "en", "zh"].includes(language)) {
+          throw new TypeError("invalid speech language");
+        }
+        const audio = decodeAudioBase64(message.data);
         send({ type: "stt_started" });
-        const { text, engine } = await transcribe(wav, {
-          language: msg.language ?? "auto",
-        });
-        if (!text) {
-          // Log enough to diagnose the "iris doesn't hear me" class
-          // of problem — engine, size of the uploaded wav, language
-          // the client asked for. If these empty events come in a
-          // lot the user is probably hitting whisper's short-clip
-          // ceiling and we should bump VAD or retry on a larger
-          // window.
-          app.log.info(
-            { engine, language: msg.language, wavBytes: wav.length },
-            "stt empty"
-          );
+        const result = await sttLimiter.run(
+          () => transcribe(audio, { language }),
+          isActive
+        );
+        if (!isActive()) throw new QueueClosedError();
+        if (!result.text) {
+          app.log.info({ engine: result.engine, wavBytes: audio.length }, "stt empty");
           send({ type: "stt_empty" });
           return;
         }
-        app.log.info(
-          {
-            engine,
-            language: msg.language,
-            wavBytes: wav.length,
-            text: text.slice(0, 80),
-          },
-          "stt done"
-        );
+        const text = validateUserText(result.text);
         send({ type: "stt_result", text });
-        const userInput = withExpression(text, msg.expression, lastFaceLabel);
-        if (msg.expression?.label) lastFaceLabel = msg.expression.label;
-        else if (msg.expression?.looking === false)
-          lastFaceLabel = "looking away";
-        await queueTurn(userInput);
-      } catch (err) {
-        app.log.error(err);
-        send({ type: "error", message: err.message || String(err) });
+        const prompt = withExpression(text, expression, lastFaceLabel);
+        updateFaceState(expression);
+        await queueTurn(prompt);
+        return;
       }
-      return;
-    }
 
-    send({ type: "error", message: `unknown message type: ${msg.type}` });
-  });
+      throw new TypeError(`unknown message type: ${String(message.type)}`);
+    };
 
-  socket.on("close", () => {
-    app.log.info({ sessionId: session.sessionId }, "client disconnected");
-    // Release the settings bus subscription so we don't leak
-    // listeners across reconnects.
-    session.dispose();
-  });
+    const reportClientError = (error) => {
+      if (error instanceof QueueClosedError) return;
+      if (error instanceof QueueLimitError) {
+        send({ type: "error", message: "too many pending requests" });
+        return;
+      }
+      const expected = error instanceof TypeError || error instanceof RangeError;
+      if (expected) app.log.warn(error);
+      else app.log.error(error);
+      send({ type: "error", message: error.message || String(error) });
+    };
 
-  // Auto-greet on fresh sessions. Fires 600 ms after connect so the
-  // client has time to push its voice preset via the "config"
-  // message first — otherwise the greeting goes out in the default
-  // voice instead of whatever the user has pinned. Skipped on
-  // resumed sessions because iris is supposed to be continuing an
-  // existing conversation, not restarting it.
-  if (!session.isResumed) {
-    setTimeout(async () => {
-      if (socket.readyState !== 1 /* WebSocket OPEN */) return;
-      const greetPrompt =
-        "[System note: the user has just opened iris — this is the " +
-        "very first turn of the conversation. Greet them warmly with " +
-        "one short natural sentence, under twelve words. Match the " +
-        "language of your persona. Don't explain what you are, don't " +
-        "narrate this note, just say hi.]";
+    socket.on("message", (raw) => {
+      let message;
       try {
-        await queueTurn(greetPrompt);
-      } catch (err) {
-        app.log.warn({ err: err.message }, "greeting failed");
+        message = JSON.parse(raw.toString());
+        if (!message || typeof message !== "object" || Array.isArray(message)) {
+          throw new TypeError("message must be an object");
+        }
+      } catch (error) {
+        send({ type: "error", message: "invalid json" });
+        return;
       }
-    }, 600);
-  }
+      if (message.type === "interrupt") {
+        interruptCurrent();
+        return;
+      }
+      if (
+        ["user_text", "user_audio", "face_transition"].includes(message.type) &&
+        !requestLimiter.take()
+      ) {
+        send({ type: "error", message: "request rate limit exceeded" });
+        return;
+      }
+      inboundQueue.enqueue(() => handleInbound(message)).catch(reportClientError);
+    });
 
-  // Ambient check-in timer. When the user goes silent for a while
-  // AND iris isn't currently speaking / holding a turn, nudge her
-  // to say one short line so the conversation doesn't feel dead.
-  const AMBIENT_SILENCE_MS = 90000;
-  const ambientTimer = setInterval(async () => {
-    if (socket.readyState !== 1) return;
-    if (pendingTurns > 0) return;
-    const idle = Date.now() - lastUserActivityAt;
-    if (idle < AMBIENT_SILENCE_MS) return;
-    // Reset the clock to half-interval so the next ambient fires at
-    // least 45 s later even if the user stays quiet. Keeps iris from
-    // talking into the void every 15 s.
-    lastUserActivityAt = Date.now() - AMBIENT_SILENCE_MS / 2;
-    const prompt =
-      "[System note: the user has been quiet for about " +
-      Math.round(idle / 1000) +
-      " seconds. Say one short natural line to gently check in, like " +
-      "'still there?' or '殿下在想什么'. Match your persona's voice. " +
-      "One line only, don't push or repeat yourself.]";
-    try {
-      await queueTurn(prompt);
-    } catch (err) {
-      app.log.warn({ err: err.message }, "ambient check-in failed");
+    const closeConnection = () => {
+      if (!active) return;
+      active = false;
+      if (activeConnection === connection) activeConnection = null;
+      if (greetTimer) clearTimeout(greetTimer);
+      clearInterval(ambientTimer);
+      inboundQueue.close();
+      turnQueue.close();
+      turnGeneration += 1;
+      ttsController?.abort();
+      session.dispose();
+      app.log.info({ sessionId: session.sessionId }, "client disconnected");
+    };
+    socket.once("close", closeConnection);
+    socket.once("error", closeConnection);
+
+    if (!session.isResumed) {
+      greetTimer = setTimeout(() => {
+        if (!isActive() || turnQueue.pending || inboundQueue.pending) return;
+        queueTurn(
+          "[System: This is the first turn. Greet the user warmly in one short natural sentence under twelve words.]"
+        ).catch(reportClientError);
+      }, 600);
+      greetTimer.unref?.();
     }
-  }, 15000);
-  socket.on("close", () => clearInterval(ambientTimer));
-});
+
+    const AMBIENT_SILENCE_MS = 90_000;
+    const ambientTimer = setInterval(() => {
+      if (!isActive() || turnQueue.pending || inboundQueue.pending) return;
+      const idle = Date.now() - lastUserActivityAt;
+      if (idle < AMBIENT_SILENCE_MS) return;
+      lastUserActivityAt = Date.now() - AMBIENT_SILENCE_MS / 2;
+      queueTurn(
+        `[System: The user has been quiet for ${Math.round(idle / 1000)} seconds. Check in gently in one short line.]`
+      ).catch(reportClientError);
+    }, 15_000);
+    ambientTimer.unref?.();
+  }
+);
 
 const hasWhisper = await whisperAvailable();
 const hasParaformer = await paraformerAvailable();
-if (!hasWhisper) {
-  app.log.warn("whisper binary or model missing — voice input will fail");
-}
+if (!hasWhisper) app.log.warn("whisper binary or model missing — voice input will fail");
 if (!hasParaformer) {
-  app.log.info(
-    "paraformer model not installed — Chinese turns will use whisper"
-  );
+  app.log.info("paraformer model not installed — Chinese turns will use whisper");
 }
 
-app.listen({ port: PORT, host: "127.0.0.1" }).then(() => {
+export async function startServer() {
+  await app.listen({ port: PORT, host: "127.0.0.1" });
   console.log(`\n  iris server running at http://localhost:${PORT}`);
   console.log(`  whisper:    ${hasWhisper ? "ready" : "missing"}`);
   console.log(`  paraformer: ${hasParaformer ? "ready (zh)" : "not installed"}\n`);
-});
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  startServer().catch((error) => {
+    app.log.error(error);
+    process.exitCode = 1;
+  });
+}

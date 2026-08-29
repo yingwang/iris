@@ -146,13 +146,23 @@ async function findEdgeTtsBin() {
  * @param {string} [opts.language]  "zh" / "en" / etc.
  * @param {string} [opts.voice]     explicit edge-tts voice name
  * @param {number} [opts.rate]      -50 .. +50 percent
+ * @param {AbortSignal} [opts.signal]
+ * @param {number} [opts.timeoutMs]
  * @returns {Promise<Buffer>}
  */
 export async function synthesize(
   text,
-  { language, voice, preset = DEFAULT_PRESET, rate = DEFAULT_RATE } = {}
+  {
+    language,
+    voice,
+    preset = DEFAULT_PRESET,
+    rate = DEFAULT_RATE,
+    signal,
+    timeoutMs = 20_000,
+  } = {}
 ) {
   if (!text || !text.trim()) return Buffer.alloc(0);
+  if (signal?.aborted) throw abortError();
 
   const bin = await findEdgeTtsBin();
   const dir = await mkdtemp(join(tmpdir(), "iris-tts-"));
@@ -176,17 +186,47 @@ export async function synthesize(
     await new Promise((resolve, reject) => {
       const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
       let stderr = "";
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        error ? reject(error) : resolve();
+      };
+      const stop = () => {
+        try {
+          if (!child.killed) child.kill("SIGTERM");
+        } catch {}
+      };
+      const onAbort = () => {
+        stop();
+        finish(abortError());
+      };
+      const timer = setTimeout(() => {
+        stop();
+        finish(new Error("edge-tts timed out"));
+      }, Math.max(1_000, timeoutMs));
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
       child.stderr.on("data", (d) => (stderr += d.toString()));
-      child.on("error", reject);
+      child.on("error", finish);
       child.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`edge-tts exited ${code}: ${stderr.slice(-500)}`));
+        if (code === 0) finish();
+        else finish(new Error(`edge-tts exited ${code}: ${stderr.slice(-500)}`));
       });
     });
     return await readFile(mp3Path);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+function abortError() {
+  const error = new Error("text-to-speech aborted");
+  error.name = "AbortError";
+  return error;
 }
 
 /** Rough language hint — any CJK ideograph → zh. */

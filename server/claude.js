@@ -256,6 +256,34 @@ export function writeSessionId(id) {
   persistSessionId(id);
 }
 
+/** Build the fail-closed CLI invocation in one place so it is testable. */
+export function buildClaudeArgs({ model, sessionId, systemPrompt, resume }) {
+  const args = [
+    "-p",
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--include-partial-messages",
+    "--verbose",
+    "--model", model,
+    // Iris is a conversational surface. The model never needs filesystem,
+    // shell, web, MCP, slash-command, hook, or plugin access. These argv are
+    // security controls rather than prompt suggestions.
+    "--setting-sources", "",
+    "--permission-mode", "dontAsk",
+    "--no-chrome",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--tools", "",
+  ];
+  if (resume) {
+    args.push("--resume", sessionId);
+  } else {
+    args.push("--session-id", sessionId);
+    args.push("--system-prompt", systemPrompt);
+  }
+  return args;
+}
+
 /**
  * Wrap the raw memory content in a clearly-labeled block so Claude
  * treats it as long-term facts rather than immediate input. Always
@@ -373,12 +401,12 @@ function loadPersistedSessionId() {
   return loadPersistedSessionMeta()?.sessionId || null;
 }
 
-function persistSessionMeta(sessionId, promptHash, preset) {
+function persistSessionMeta(sessionId, promptHash, preset, model) {
   try {
     if (!existsSync(SESSION_DIR)) mkdirSync(SESSION_DIR, { recursive: true });
     writeFileSync(
       SESSION_META_PATH,
-      JSON.stringify({ sessionId, promptHash, preset }, null, 2) + "\n",
+      JSON.stringify({ sessionId, promptHash, preset, model }, null, 2) + "\n",
       "utf8"
     );
     // Keep the legacy file in sync for any older tooling that reads it.
@@ -393,7 +421,7 @@ function persistSessionId(id) {
   // hash/preset yet (for example a manual "new session" click). Stores
   // the id alongside null metadata so the next boot treats it as
   // legacy and revalidates.
-  persistSessionMeta(id, null, null);
+  persistSessionMeta(id, null, null, null);
 }
 
 // Default to Sonnet — noticeably faster than Opus for the same chat
@@ -402,10 +430,22 @@ function persistSessionId(id) {
 const DEFAULT_MODEL = process.env.IRIS_CLAUDE_MODEL || "sonnet";
 
 export class ClaudeSession {
-  constructor({ sessionId, systemPrompt, model, preset } = {}) {
-    this.preset = preset ?? DEFAULT_PRESET;
+  constructor({
+    sessionId,
+    systemPrompt,
+    model,
+    preset,
+    spawnImpl = spawn,
+    persist = true,
+  } = {}) {
+    const persisted = loadPersistedSessionMeta();
+    this.preset =
+      preset ??
+      (!sessionId && VOICE_PRESETS[persisted?.preset]
+        ? persisted.preset
+        : DEFAULT_PRESET);
     this.systemPrompt = systemPrompt ?? buildSystemPrompt(this.preset);
-    this.model = model ?? DEFAULT_MODEL;
+    this.model = model ?? (!sessionId ? persisted?.model : null) ?? DEFAULT_MODEL;
 
     const currentHash = hashPrompt(this.systemPrompt);
 
@@ -422,11 +462,11 @@ export class ClaudeSession {
     // role" bug: before, we'd always --resume the old session and
     // replay the old system prompt, completely ignoring any
     // persona.md edits. Now a changed prompt forces a fresh session.
-    const persisted = loadPersistedSessionMeta();
     const canResume =
       persisted &&
       persisted.promptHash === currentHash &&
-      persisted.preset === this.preset;
+      persisted.preset === this.preset &&
+      (!persisted.model || persisted.model === this.model);
 
     if (sessionId) {
       this.sessionId = sessionId;
@@ -444,17 +484,19 @@ export class ClaudeSession {
       // found". Instead we persist only after the first successful
       // send completes (in the send() finally block).
     }
-    this.child = null;
+    this.spawnImpl = spawnImpl;
+    this.persist = persist;
+    this.childState = null;
+    this.generation = 0;
+    this.closingPromise = Promise.resolve();
     // Incremented every time we spawn a fresh subprocess. Used to
     // track whether --session-id (first spawn, creates the session)
     // or --resume (subsequent spawns after a kill) is appropriate.
     this.spawnCount = 0;
-    // Set when the caller wants the in-flight turn aborted. Cleared
-    // at the start of each new send().
-    this.cancelled = false;
-    // The current turn's sink — push() appends parsed JSON events
-    // and notifies any waiting consumer.
-    this.turnSink = null;
+    // A sink belongs to one turn and one child generation. It is never
+    // looked up through shared mutable state by an old child's callbacks.
+    this.activeTurn = null;
+    this.disposed = false;
     // Flag set by the settings bus when memory.md has been edited
     // since the last turn. The next send() prepends a bracketed
     // "memory update" note to the user message so Claude picks up
@@ -464,10 +506,12 @@ export class ClaudeSession {
     // Wire up the settings event bus so this session reacts to
     // persona / memory edits made via the HTTP API.
     this.onPersonaChanged = () => this.resetSession();
+    this.onSessionReset = (sessionId) => this.resetSession(sessionId);
     this.onMemoryChanged = () => {
       this.pendingMemoryNote = true;
     };
     settingsBus.on("persona-changed", this.onPersonaChanged);
+    settingsBus.on("session-reset", this.onSessionReset);
     settingsBus.on("memory-changed", this.onMemoryChanged);
   }
 
@@ -476,9 +520,11 @@ export class ClaudeSession {
    * we don't leak subscriptions across reconnects.
    */
   dispose() {
+    this.disposed = true;
     settingsBus.off("persona-changed", this.onPersonaChanged);
+    settingsBus.off("session-reset", this.onSessionReset);
     settingsBus.off("memory-changed", this.onMemoryChanged);
-    this.cancel();
+    return this.cancel();
   }
 
   /**
@@ -492,12 +538,9 @@ export class ClaudeSession {
    * session log, so the only way to make the change take effect is
    * to start over.
    */
-  resetSession() {
-    try {
-      if (this.child && !this.child.killed) this.child.kill("SIGTERM");
-    } catch {}
-    this.child = null;
-    this.sessionId = randomUUID();
+  resetSession(sessionId = randomUUID()) {
+    this.cancel();
+    this.sessionId = sessionId;
     this.isResumed = false;
     this.spawnCount = 0;
     this.systemPrompt = buildSystemPrompt(this.preset);
@@ -541,82 +584,143 @@ export class ClaudeSession {
    * with --session-id on the cold start and --resume on any respawn
    * so conversation history survives interrupts.
    */
-  #ensureChild() {
-    if (this.child && !this.child.killed) return;
+  async #ensureChild() {
+    if (this.disposed) throw new Error("claude session is closed");
+    if (this.childState && !this.childState.closed) return this.childState;
+    await this.closingPromise.catch(() => {});
+    if (this.disposed) throw new Error("claude session is closed");
 
-    const args = [
-      "-p",
-      "--input-format", "stream-json",
-      "--output-format", "stream-json",
-      "--verbose",
-      "--model", this.model,
-    ];
     // First spawn uses --session-id (creates the session) unless we
     // loaded one from disk, in which case we --resume it so Claude
     // replays the history. Every subsequent respawn (after an
     // interrupt) also uses --resume.
     const shouldResume = this.spawnCount > 0 || this.isResumed;
-    if (shouldResume) {
-      args.push("--resume", this.sessionId);
-    } else {
-      args.push("--session-id", this.sessionId);
-      args.push("--append-system-prompt", this.systemPrompt);
-    }
+    const args = buildClaudeArgs({
+      model: this.model,
+      sessionId: this.sessionId,
+      systemPrompt: this.systemPrompt,
+      resume: shouldResume,
+    });
     this.spawnCount += 1;
 
-    const child = spawn("claude", args, {
+    const child = this.spawnImpl("claude", args, {
       stdio: ["pipe", "pipe", "pipe"],
     });
-    this.child = child;
+    let resolveClosed;
+    let rejectReady;
+    let resolveReady;
+    const state = {
+      child,
+      generation: ++this.generation,
+      sink: null,
+      closed: false,
+      expectedTermination: false,
+      spawnError: null,
+      stderr: "",
+      closedPromise: new Promise((resolve) => {
+        resolveClosed = resolve;
+      }),
+      readyPromise: new Promise((resolve, reject) => {
+        resolveReady = resolve;
+        rejectReady = reject;
+      }),
+    };
+    this.childState = state;
 
     // Line-buffered stdout parser. stream-json emits one JSON object
     // per newline — we dispatch each parsed object to the active
     // turn's sink (or drop it on the floor if no turn is active,
     // which happens for the tail of a cancelled turn).
     let buffer = "";
+    const dispatchLine = (line) => {
+      if (!line) return;
+      try {
+        state.sink?.push(JSON.parse(line));
+      } catch {
+        // Claude occasionally writes diagnostics to stdout. They are not
+        // protocol events and must not poison the live turn.
+      }
+    };
     child.stdout.on("data", (data) => {
       buffer += data.toString();
       let nl;
       while ((nl = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, nl).trim();
         buffer = buffer.slice(nl + 1);
-        if (!line) continue;
-        let obj;
-        try {
-          obj = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (this.turnSink) this.turnSink.push(obj);
+        dispatchLine(line);
       }
     });
 
-    let stderrBuf = "";
     child.stderr.on("data", (d) => {
-      stderrBuf += d.toString();
+      state.stderr = (state.stderr + d.toString()).slice(-4000);
     });
 
-    child.on("exit", (code) => {
-      if (this.turnSink) {
-        this.turnSink.end(
-          code !== 0 && stderrBuf
-            ? new Error(`claude exited ${code}: ${stderrBuf.slice(-500)}`)
-            : null
-        );
-      }
-      if (this.child === child) this.child = null;
+    const streamError = (name) => (error) => {
+      const wrapped = new Error(`claude ${name} error: ${error.message}`);
+      state.sink?.end(wrapped);
+    };
+    child.stdin.on("error", streamError("stdin"));
+    child.stdout.on("error", streamError("stdout"));
+    child.stderr.on("error", streamError("stderr"));
+
+    child.once("spawn", resolveReady);
+    child.once("error", (error) => {
+      state.spawnError = error;
+      rejectReady(error);
+      state.sink?.end(error);
     });
+    child.once("close", (code, signal) => {
+      dispatchLine(buffer.trim());
+      state.closed = true;
+      const earlyClose =
+        !state.expectedTermination && state.sink
+          ? state.spawnError ||
+            new Error(
+              `claude closed before turn completed (${code ?? signal ?? "unknown"})${
+                state.stderr ? `: ${state.stderr.slice(-500)}` : ""
+              }`
+            )
+          : null;
+      state.sink?.end(earlyClose);
+      state.sink = null;
+      if (this.childState === state) this.childState = null;
+      resolveClosed();
+    });
+
+    await state.readyPromise;
+    return state;
   }
 
   /** Abort the in-flight turn, if any. Safe to call concurrently. */
   cancel() {
-    this.cancelled = true;
-    if (this.turnSink) this.turnSink.end(null);
-    if (this.child && !this.child.killed) {
-      try {
-        this.child.kill("SIGTERM");
-      } catch {}
+    const state = this.childState;
+    const sink = this.activeTurn;
+    if (sink) {
+      sink.cancelled = true;
+      sink.end(null);
+      if (state?.sink === sink) state.sink = null;
     }
+    if (!state || state.closed) return this.closingPromise;
+
+    state.expectedTermination = true;
+    if (this.childState === state) this.childState = null;
+    try {
+      if (!state.child.killed) state.child.kill("SIGTERM");
+    } catch {}
+    const waitForClose = Promise.race([
+      state.closedPromise,
+      new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            if (!state.closed) state.child.kill("SIGKILL");
+          } catch {}
+          resolve();
+        }, 1500);
+        timer.unref?.();
+      }),
+    ]);
+    this.closingPromise = waitForClose;
+    return waitForClose;
   }
 
   /**
@@ -629,7 +733,7 @@ export class ClaudeSession {
    * turn completion) or when cancel() is called.
    */
   async *send(userText) {
-    this.cancelled = false;
+    if (this.disposed) throw new Error("claude session is closed");
 
     // If memory changed since the last turn, inject a bracketed
     // note so Claude picks up the new facts in-context. Keeps
@@ -675,7 +779,8 @@ export class ClaudeSession {
    * stale --resume target is detected.
    */
   async *#runTurn(userText) {
-    this.#ensureChild();
+    if (this.activeTurn) throw new Error("a claude turn is already in flight");
+    const state = await this.#ensureChild();
 
     const queue = [];
     let resolver = null;
@@ -687,9 +792,16 @@ export class ClaudeSession {
     // running, so we need to translate this into a thrown error
     // ourselves.
     let resultError = null;
+    let completed = false;
+    const textState = { emitted: "", sawDelta: false };
 
     const sink = {
       push(obj) {
+        if (ended) return;
+        if (queue.length >= 2048) {
+          this.end(new Error("claude output queue exceeded its limit"));
+          return;
+        }
         queue.push(obj);
         if (resolver) {
           const r = resolver;
@@ -698,6 +810,7 @@ export class ClaudeSession {
         }
       },
       end(err) {
+        if (ended) return;
         ended = true;
         endError = err;
         if (resolver) {
@@ -706,8 +819,10 @@ export class ClaudeSession {
           r();
         }
       },
+      cancelled: false,
     };
-    this.turnSink = sink;
+    this.activeTurn = sink;
+    state.sink = sink;
 
     // Write the user message as a single JSON line on stdin. The
     // stream-json input format wraps the raw Anthropic message shape
@@ -717,15 +832,29 @@ export class ClaudeSession {
       message: { role: "user", content: userText },
     };
     try {
-      this.child.stdin.write(JSON.stringify(event) + "\n");
+      await new Promise((resolve, reject) => {
+        if (state.closed || state.spawnError || state.child.stdin.destroyed) {
+          reject(state.spawnError || new Error("claude stdin is closed"));
+          return;
+        }
+        try {
+          state.child.stdin.write(JSON.stringify(event) + "\n", (error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        } catch (error) {
+          reject(error);
+        }
+      });
     } catch (err) {
-      this.turnSink = null;
+      if (state.sink === sink) state.sink = null;
+      if (this.activeTurn === sink) this.activeTurn = null;
       throw err;
     }
 
     try {
       while (true) {
-        if (this.cancelled) break;
+        if (sink.cancelled) break;
         if (queue.length === 0) {
           if (ended) {
             if (endError) throw endError;
@@ -742,6 +871,7 @@ export class ClaudeSession {
         // stop yielding and return. But we first check for error
         // results, which can signal a stale resume target.
         if (obj.type === "result") {
+          completed = true;
           if (obj.is_error) {
             const msg =
               (obj.errors && obj.errors.join?.("; ")) ||
@@ -751,11 +881,12 @@ export class ClaudeSession {
           }
           break;
         }
-        const chunk = extractTextChunk(obj);
+        const chunk = extractTextChunk(obj, textState);
         if (chunk) yield chunk;
       }
     } finally {
-      if (this.turnSink === sink) this.turnSink = null;
+      if (state.sink === sink) state.sink = null;
+      if (this.activeTurn === sink) this.activeTurn = null;
     }
 
     if (resultError) throw resultError;
@@ -763,11 +894,14 @@ export class ClaudeSession {
     // First successful turn — persist the meta file now that we
     // know Claude has actually materialized the session on its side.
     // On subsequent successful turns this is a cheap no-op rewrite.
-    persistSessionMeta(
-      this.sessionId,
-      hashPrompt(this.systemPrompt),
-      this.preset
-    );
+    if (completed && !sink.cancelled && this.persist) {
+      persistSessionMeta(
+        this.sessionId,
+        hashPrompt(this.systemPrompt),
+        this.preset,
+        this.model
+      );
+    }
   }
 }
 
@@ -783,31 +917,60 @@ const SYSTEM_NOISE = new Set([
   "(no content)",
 ]);
 
-function extractTextChunk(obj) {
+export function extractTextChunk(obj, state = null) {
   if (!obj || typeof obj !== "object") return null;
+
+  // With --include-partial-messages, Claude Code wraps Anthropic SDK
+  // deltas in {type:"stream_event", event:{...}}.
+  const event =
+    obj.type === "stream_event" && obj.event && typeof obj.event === "object"
+      ? obj.event
+      : obj;
 
   // Ignore system / result / rate-limit envelopes entirely. Each turn
   // in persistent mode re-emits a system/init block with the full
   // tool list, which we don't want to confuse for assistant text.
-  if (obj.type === "system" || obj.type === "result") return null;
-  if (obj.type === "rate_limit_event") return null;
-  if (obj.subtype === "init" || obj.subtype === "result") return null;
+  if (event.type === "system" || event.type === "result") return null;
+  if (event.type === "rate_limit_event") return null;
+  if (event.subtype === "init" || event.subtype === "result") return null;
+
+  const unseen = (text, isDelta) => {
+    if (!text || SYSTEM_NOISE.has(text.trim())) return null;
+    if (!state) return text;
+    if (isDelta) {
+      state.sawDelta = true;
+      state.emitted += text;
+      return text;
+    }
+    if (!state.emitted) {
+      state.emitted = text;
+      return text;
+    }
+    if (text.startsWith(state.emitted)) {
+      const suffix = text.slice(state.emitted.length);
+      state.emitted = text;
+      return suffix || null;
+    }
+    if (state.emitted.endsWith(text) || state.sawDelta) return null;
+    state.emitted += text;
+    return text;
+  };
 
   // Top-level {type: "assistant", message: {content: [{type: "text", text: "..."}]}}
-  if (obj.type === "assistant" && obj.message?.content) {
-    const parts = obj.message.content
+  if (event.type === "assistant" && event.message?.content) {
+    const parts = event.message.content
       .filter((c) => c.type === "text" && c.text)
       .map((c) => c.text);
     const joined = parts.join("");
-    if (!joined || SYSTEM_NOISE.has(joined.trim())) return null;
-    return joined;
+    return unseen(joined, false);
   }
 
   // Streaming delta {type: "content_block_delta", delta: {type: "text_delta", text: "..."}}
-  if (obj.type === "content_block_delta" && obj.delta?.type === "text_delta") {
-    const t = obj.delta.text;
-    if (!t || SYSTEM_NOISE.has(t.trim())) return null;
-    return t;
+  if (
+    event.type === "content_block_delta" &&
+    event.delta?.type === "text_delta"
+  ) {
+    return unseen(event.delta.text, true);
   }
 
   return null;
